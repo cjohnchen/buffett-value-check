@@ -196,22 +196,35 @@ def fetch_dividends(secucode, code6, years=12):
 
 # ---------- 年末市值（一美元测试用） ----------
 def _tencent_yearend(gt, year):
-    """腾讯不复权日K，取该年最后一个交易日收盘价"""
-    url = (
-        "https://ifzq.gtimg.cn/appstock/app/fqkline/get?"
-        f"param={gt},day,{year}-12-01,{year}-12-31,40,"
-    )
-    try:
-        req = urllib.request.Request(url, headers=HEADERS)
-        with urllib.request.urlopen(req, timeout=15) as resp:
-            d = json.loads(resp.read().decode("utf-8", errors="replace"))
-        k = d["data"][gt]
-        arr = k.get("day") or k.get("qfqday") or []
-        if not arr:
-            return None
-        return float(arr[-1][2])  # [日期, 开, 收, 高, 低, 量]
-    except Exception:
-        return None
+    """腾讯不复权日 K，取该年最后一个交易日收盘价
+
+    V5.3：fqkline 端点（web.ifzq）已被 WAF 拦成 HTML/501，改走 kline/kline；
+    仍然失败就返回 None，由上层标「序列缺失」，不要静默当成通过。
+    """
+    hdr = {"User-Agent": HEADERS["User-Agent"], "Referer": "https://gu.qq.com/"}
+    urls = [
+        ("https://ifzq.gtimg.cn/appstock/app/kline/kline?"
+         f"param={gt},day,{year}-12-01,{year}-12-31,40"),
+        ("https://ifzq.gtimg.cn/appstock/app/fqkline/get?"
+         f"param={gt},day,{year}-12-01,{year}-12-31,40,qfq"),
+    ]
+    for url in urls:
+        for _ in range(2):
+            try:
+                req = urllib.request.Request(url, headers=hdr)
+                with urllib.request.urlopen(req, timeout=15) as resp:
+                    raw = resp.read().decode("utf-8", errors="replace")
+                if not raw.lstrip().startswith("{"):
+                    break                      # WAF 页面，换端点
+                d = json.loads(raw)
+                k = d["data"][gt]
+                arr = k.get("day") or k.get("qfqday") or []
+                if not arr:
+                    return None
+                return float(arr[-1][2])       # [日期, 开, 收, 高, 低, 量]
+            except Exception:
+                time.sleep(0.4)
+    return None
 
 
 def fetch_year_end_market_cap(secucode, gt, years, shares_by_year):
@@ -274,7 +287,7 @@ def fetch_annual_reports(code, years=10, use_cache=True):
           dividends, shares, industry_type
     """
     secucode, secid, gt = normalize_code(code)
-    key = f"annual_v2_{secucode}_{years}"
+    key = f"annual_v3_{secucode}_{years}"      # v3：股本单位校正，旧缓存作废
 
     if use_cache:
         cached = _cache_read(key)
@@ -316,11 +329,9 @@ def fetch_annual_reports(code, years=10, use_cache=True):
         dep_parts = [_num(c.get(k)) for k in ("FA_IR_DEPR", "IA_AMORTIZE", "LPE_AMORTIZE")]
         dep = sum(x for x in dep_parts if x is not None) if any(x is not None for x in dep_parts) else None
 
-        # 分红总额 = 每 10 股派息 / 10 * 股本
+        # 分红总额 = 每 10 股派息 / 10 * 股本（股本单位校正后再算，见下方 factor）
         per10_list = div_raw.get(y, [])
-        dividends = None
-        if per10_list and shares:
-            dividends = round(sum(per10_list) / 10 * shares / 1e8, 4)
+        dividends = round(sum(per10_list) / 10 * shares / 1e8, 4) if (per10_list and shares) else None
 
         if is_fin:
             # 银行无存货/应收/应付科目，投入资本口径不成立，统一置 0
@@ -365,6 +376,29 @@ def fetch_annual_reports(code, years=10, use_cache=True):
             "basis": "annual",
             "industry_type": kind,
         })
+
+    # 股本单位校正（V5.3）
+    # SHARE_CAPITAL 是「股本金额（元）」，不是股数：面值 1 元的公司碰巧相等，
+    # 面值 0.1 元的（紫金矿业、部分 A+H）会整整差 10 倍 —— 紫金 26.59 亿 vs 实际
+    # 265.9 亿股，市值算成 917 亿（真实 6395 亿），PE 被算成 1.2。
+    # 用腾讯「总市值 ÷ 现价」反推真实股数，再按比例回推历年，保留增发/转增变化。
+    rt = fetch_realtime(code) or {}
+    factor = 1.0
+    mc_now, px_now = rt.get("market_cap"), rt.get("price")
+    if out and mc_now and px_now and out[-1].get("shares"):
+        raw_last = out[-1]["shares"]
+        if raw_last and raw_last > 0:
+            f = (mc_now / px_now) / raw_last          # 总市值(亿)÷价(元)=亿股
+            if 0.05 < f < 20 and abs(f - 1) > 0.02:
+                factor = round(f, 6)
+    if factor != 1.0:
+        for r in out:
+            if r.get("shares"):
+                r["shares"] = round(r["shares"] * factor, 4)
+            if r.get("dividends"):
+                r["dividends"] = round(r["dividends"] * factor, 4)
+    for r in out:
+        r["share_factor"] = factor
 
     # 补年末市值（一美元测试需要）
     if out:

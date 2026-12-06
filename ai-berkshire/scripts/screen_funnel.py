@@ -114,7 +114,7 @@ def _keep_code(code, secucode):
     return True
 
 
-def stage1(report_date, min_roic, max_debt, min_rev_yi, page_size, out_dir):
+def stage1(report_date, min_roic, max_debt, min_rev_yi, page_size, out_dir, min_profit_yoy=None):
     cols = ("SECUCODE,SECURITY_CODE,SECURITY_NAME_ABBR,ORG_TYPE,REPORT_DATE,ROIC,ZCFZL,"
             "PARENTNETPROFIT,TOTALOPERATEREVE,TOTALOPERATEREVETZ,PARENTNETPROFITTZ,"
             "ROEJQ,XSMLL")
@@ -129,6 +129,11 @@ def stage1(report_date, min_roic, max_debt, min_rev_yi, page_size, out_dir):
     for d in raw:
         code, secu, name = d.get("SECURITY_CODE"), d.get("SECUCODE", ""), d.get("SECURITY_NAME_ABBR") or ""
         if not _keep_code(code, secu) or not _clean_name(name):
+            continue
+        # 同比过滤：默认关闭。旧版把「营收/净利同比不能崩」暗藏在清洗里，
+        # 结果把 2025 年净利 −19.6% 的泸州老窖直接删掉；现在要过滤必须显式传参。
+        if min_profit_yoy is not None and (d.get("PARENTNETPROFITTZ") is None
+                                           or d["PARENTNETPROFITTZ"] < min_profit_yoy):
             continue
         # 同一代码可能同时出现 A/B 或不同市场，按 SH>SZ>BJ 优先保留
         rank = 0 if secu.endswith(".SH") else 1 if secu.endswith(".SZ") else 2
@@ -211,7 +216,12 @@ def _prefixed(code):
     return ("sh" if code[0] in "56" else "bj" if code[0] in "489" else "sz") + code
 
 
-def realtime_prices(codes):
+def realtime_quotes(codes):
+    """腾讯批量行情：现价、总市值（亿）、PE(TTM)、PB。40 只一请求。
+
+    V5.3：PE/PB/股息率一律走这里，不再用「股本 × 价格」自己拼市值 ——
+    会计上的 SHARE_CAPITAL 是股本金额，面值 0.1 元的公司会差 10 倍。
+    """
     out = {}
     for i in range(0, len(codes), 40):
         q = ",".join(_prefixed(c) for c in codes[i:i + 40])
@@ -223,12 +233,17 @@ def realtime_prices(codes):
             continue
         for line in raw.split(";"):
             f = line.split("~")
-            if len(f) < 33:
+            if len(f) < 47:
                 continue
-            try:
-                out[f[2]] = float(f[3])
-            except ValueError:
-                pass
+
+            def num(idx):
+                try:
+                    return float(f[idx])
+                except (ValueError, IndexError):
+                    return None
+
+            out[f[2]] = {"price": num(3), "mcap": num(45),
+                         "pe_ttm": num(39), "pb": num(46)}
         time.sleep(0.2)
     return out
 
@@ -242,39 +257,38 @@ def _cagr(a, b, y):
 def one_dollar(rows):
     """一美元测试：留存 1 元是否创造 ≥1 元市值。
 
-    两个实战坑：
-      · 窗口不足 5 年（次新股）时比值噪声极大 → 不判定，标窗口不足；
-      · 基期落在最早可得年，可能是上市当年甚至上市前 → 基期失真，单独标注。
+    返回 (值, 年数, 备注, 状态)。状态 ok / short / no_series / no_retained。
+    V5.3：算不出来时明确标注，绝不静默当成「通过」——旧版就是这样放水的。
     """
-    base = next((x for x in rows if x.get("market_cap") and x.get("shares")), None)
-    if not base or base is rows[-1]:
-        return None, None, "无可用市值序列"
+    got = [x for x in rows if x.get("market_cap")]
+    if len(got) < 2 or got[-1] is not rows[-1]:
+        return None, None, "年末市值序列缺失（接口未返回）", "no_series"
+    base = got[0]
     win = rows[-1]["year"] - base["year"]
-    retained = sum((x["net_income"] or 0) - (x.get("dividends") or 0)
-                   for x in rows
-                   if x.get("net_income") is not None
-                   and base["year"] < x["year"] <= rows[-1]["year"])
     if win < 5:
-        return None, win, f"窗口仅 {win} 年（<5），比值噪声大，不判定"
+        return None, win, f"窗口仅 {win} 年（<5），比值噪声大，不判定", "short"
+    retained = sum((x["net_income"] or 0) - (x.get("dividends") or 0)
+                   for x in rows if x.get("net_income") is not None
+                   and base["year"] < x["year"] <= rows[-1]["year"])
     if retained <= 0:
-        return None, win, "区间留存为负（分红≥净利），无法判定"
+        return None, win, "区间留存为负（分红≥净利），无法判定", "no_retained"
     d = (rows[-1]["market_cap"] - base["market_cap"]) / retained
-    note = ""
-    if base["year"] == rows[0]["year"]:
-        note = "基期=最早可得年，可能含上市当年，比值偏高需打折"
-    return d, win, note
+    note = "基期=最早可得年，可能含上市当年，比值偏高需打折" \
+        if base["year"] == rows[0]["year"] else ""
+    return d, win, note, "ok"
 
 
 def stage3(gate_rows, out_dir):
     rows = [r for r in gate_rows if r.get("ok") and not r.get("financial")
             and not r.get("veto") and r.get("class") in ("A", "B")]
-    print(f"[3/3] 估值：{len(rows)} 只进入估值档（已剔除否决/金融/数据不足）")
-    px = realtime_prices([r["code"] for r in rows])
-    print(f"      实时价 {len(px)}/{len(rows)}")
+    print(f"[3/3] 估值：{len(rows)} 只（A+B 类、无否决、非金融）进入估值档")
+    q = realtime_quotes([r["code"] for r in rows])
+    print(f"      实时行情 {len(q)}/{len(rows)}")
 
     out = []
     for r in rows:
         code = r["code"]
+        rt = q.get(code) or {}
         try:
             hist = sorted(fetch_annual_reports(code, years=10), key=lambda x: x["year"])
         except Exception:
@@ -282,13 +296,17 @@ def stage3(gate_rows, out_dir):
         if len(hist) < 3:
             continue
         last = hist[-1]
-        price = px.get(code)
-        shares = last.get("shares")                      # 亿股
-        mcap_now = price * shares if (price and shares) else last.get("market_cap")
         ni = last.get("net_income")
-        pe = mcap_now / ni if (mcap_now and ni and ni > 0) else None
-        div_yield = (last.get("dividends") or 0) / mcap_now if (mcap_now and last.get("dividends")) else None
-        dollar, win, note = one_dollar(hist)
+        price = rt.get("price")
+        mcap_now = rt.get("mcap") or (price * last["shares"] if (price and last.get("shares")) else None)
+        pe_ttm = rt.get("pe_ttm")
+        pe_annual = mcap_now / ni if (mcap_now and ni and ni > 0) else None
+        pe = pe_ttm if pe_ttm else pe_annual        # TTM 优先，缺则「现价市值 ÷ 年报净利」
+        div_yield = (last["dividends"] / mcap_now) if (last.get("dividends") and mcap_now) else None
+        div_suspect = bool(div_yield and div_yield > 0.12)   # 分红字段混口径时会冒出 14%
+        if div_suspect:
+            div_yield = None
+        dollar, win, note, dstatus = one_dollar(hist)
 
         gates = []
         if pe is not None and pe > 35:
@@ -306,88 +324,96 @@ def stage3(gate_rows, out_dir):
 
         out.append({
             "code": code, "name": r["name"], "class": r["class"],
-            "price": price, "pe": pe, "div_yield": div_yield,
+            "price": price, "pe": pe, "pe_ttm": pe_ttm, "pe_annual": pe_annual,
+            "pb": rt.get("pb"), "div_yield": div_yield, "div_suspect": div_suspect,
             "mcap_now": mcap_now, "ni": ni,
             "roic": r.get("roic_median"), "cash_conv": r.get("cash_conv"),
             "capex_ocf": r.get("capex_ocf"), "inc_ret": r.get("inc_ret"),
-            "dollar": dollar, "window": win, "dollar_note": note,
+            "dollar": dollar, "window": win, "dollar_note": note, "dollar_status": dstatus,
             "g_ni": _cagr(hist[0].get("net_income"), ni, len(hist) - 1),
             "g_rev": _cagr(hist[0].get("revenue"), last.get("revenue"), len(hist) - 1),
             "periods": r.get("periods"), "span": r.get("span"),
             "fails": gates,
         })
 
-    tier_a = [x for x in out if not x["fails"]]
+    # 甲档只收「一美元已验证且 ≥1」；算不出来的单列，不混进甲档也不当成通过
+    tier_a = [x for x in out if not x["fails"] and x["dollar_status"] == "ok" and (x["dollar"] or 0) >= 1]
+    tier_unv = [x for x in out if not x["fails"] and x not in tier_a]
     tier_b = [x for x in out if x["fails"]]
-    tier_a.sort(key=lambda x: (x["pe"] or 999))
-    tier_b.sort(key=lambda x: (len(x["fails"]), x["pe"] or 999))
+
+    key = lambda x: (x["class"] != "A", x["pe"] or 999)      # A 类优先，再按 PE
+    for lst in (tier_a, tier_unv):
+        lst.sort(key=key)
+    tier_b.sort(key=lambda x: (len(x["fails"]), x["class"] != "A", x["pe"] or 999))
 
     fin = [r for r in gate_rows if r.get("financial")]
-    json.dump({"tier_a": tier_a, "tier_b": tier_b, "financial": fin},
+    json.dump({"tier_a": tier_a, "tier_a_unverified": tier_unv, "tier_b": tier_b, "financial": fin},
               open(os.path.join(out_dir, OUT_FINAL), "w", encoding="utf-8"),
               ensure_ascii=False, indent=1)
-    write_md(tier_a, tier_b, fin, os.path.join(out_dir, OUT_MD))
+    write_md(tier_a, tier_unv, tier_b, fin, os.path.join(out_dir, OUT_MD))
 
     def show(title, lst):
         print(f"\n===== {title}（{len(lst)} 只）=====")
         if not lst:
             return
-        print(f"{'代码':<8}{'名称':<10}{'类':<3}{'现价':>8}{'PE':>7}{'股息':>7}"
+        print(f"{'代码':<8}{'名称':<10}{'类':<3}{'现价':>8}{'PE':>7}{'PB':>6}{'股息':>7}"
               f"{'ROIC中位':>9}{'现金转化':>9}{'一美元':>10}{'净利CAGR':>9}")
         for x in lst[:30]:
-            dollar_s = f"{x['dollar']:.2f}/{x['window']}y" if x["dollar"] is not None else "—"
+            dollar_s = f"{x['dollar']:.2f}/{x['window']}y" if x["dollar"] is not None else "未验证"
             print(f"{x['code']:<8}{x['name'][:9]:<10}{x['class'] or '?':<3}"
-                  f"{(x['price'] or 0):>8.2f}{(x['pe'] or 0):>7.1f}"
+                  f"{(x['price'] or 0):>8.2f}{(x['pe'] or 0):>7.1f}{(x['pb'] or 0):>6.1f}"
                   f"{(x['div_yield'] * 100 if x['div_yield'] else 0):>6.1f}%"
                   f"{(x['roic'] or 0) * 100:>8.0f}%"
                   f"{(x['cash_conv'] or 0) * 100:>8.0f}%"
                   f"{dollar_s:>10}"
                   f"{(x['g_ni'] * 100 if x['g_ni'] is not None else 0):>8.1f}%")
 
-    show("甲档：无否决 + 全项约束通过", tier_a)
+    show("甲档：无否决 + 全项约束通过 + 一美元已验证", tier_a)
+    show("甲档（待验证）：约束都过，但一美元算不出来", tier_unv)
     show("乙档：无否决但有单项不达标", tier_b)
     print(f"\n      → {OUT_FINAL} / {OUT_MD}")
 
 
-def write_md(tier_a, tier_b, fin, path):
+def write_md(tier_a, tier_unv, tier_b, fin, path):
     def pct(v, d=0):
         return "—" if v is None else f"{v * 100:.{d}f}%"
 
     def table(lst):
-        head = ("| 代码 | 名称 | 类 | 现价 | PE | 股息率 | ROIC中位 | 现金转化 | "
-                "一美元 | 净利CAGR | 不达标项 |\n|---|---|---|---|---|---|---|---|---|---|---|\n")
+        head = ("| 代码 | 名称 | 类 | 现价 | PE | PB | 股息率 | ROIC中位 | 现金转化 | "
+                "一美元 | 净利CAGR | 不达标项 |\n|---|---|---|---|---|---|---|---|---|---|---|---|\n")
         body = ""
         for x in lst:
-            if not x.get("pe"):
-                continue
             dollar_s = (f"{x['dollar']:.2f}（{x['window']}年）"
-                        if x["dollar"] is not None else "—")
+                        if x["dollar"] is not None else (x.get("dollar_note") or "未验证"))
             body += (f"| {x['code']} | {x['name']} | {x['class']} | "
-                     f"{x['price']:.2f} | {x['pe']:.1f} | {pct(x['div_yield'], 1)} | "
-                     f"{pct(x['roic'])} | {pct(x['cash_conv'])} | {dollar_s} | "
-                     f"{pct(x['g_ni'], 1)} | {'、'.join(x['fails']) or '—'} |\n")
+                     f"{x['price']:.2f} | {x['pe']:.1f} | {x['pb']:.1f} | "
+                     f"{pct(x['div_yield'], 1)} | {pct(x['roic'])} | {pct(x['cash_conv'])} | "
+                     f"{dollar_s} | {pct(x['g_ni'], 1)} | {'、'.join(x['fails']) or '—'} |\n")
         return head + body
 
     lines = ["# 全市场巴菲特式选股漏斗结果\n",
-             "口径：10 年年报（东财直连），PE 用现价×总股本，一美元测试用年末市值。\n",
-             f"\n## 甲档（无否决 + 全项约束通过）：{len(tier_a)} 只\n\n", table(tier_a),
+             "口径：10 年年报（东财直连）；PE 用腾讯实时 TTM，PB、股息率同为腾讯实时市值口径；"
+             "一美元测试用年末市值与区间留存。\n",
+             f"\n## 甲档（无否决 + 全项约束通过 + 一美元≥1）：{len(tier_a)} 只\n\n", table(tier_a),
+             f"\n## 甲档·待验证（约束都过，一美元序列缺失或窗口不足）：{len(tier_unv)} 只\n\n", table(tier_unv),
              f"\n## 乙档（无否决，但有单项不达标）：{len(tier_b)} 只\n\n", table(tier_b)]
     if fin:
         lines.append(f"\n## 金融股转人工：{len(fin)} 只\n\n")
         lines.append("、".join(f"{x['name']}({x['code']})" for x in fin) + "\n")
-    lines.append("\n> 名单不是买入指令：需再核对当年报后有无重大变化、"
-                 "行业敞口是否过度集中、以及估值分位。\n")
+    lines.append("\n> 名单不是买入指令：能力圈、行业周期、治理结构三项脚本不判，必须人工过一遍。\n")
     open(path, "w", encoding="utf-8").write("".join(lines))
 
 
 # ---------------- 入口 ----------------
 def main():
-    ap = argparse.ArgumentParser(description="A 股巴菲特选股漏斗 V5.2")
+    ap = argparse.ArgumentParser(description="A 股巴菲特选股漏斗 V5.3")
     ap.add_argument("--stage", type=int, choices=[1, 2, 3], help="只跑某一段（默认全跑）")
     ap.add_argument("--report-date", default=None, help="年报报告期，默认自动探测")
     ap.add_argument("--min-roic", type=float, default=12, help="初筛 ROIC 下限（%%）")
     ap.add_argument("--max-debt", type=float, default=70, help="初筛资产负债率上限（%%）")
     ap.add_argument("--min-rev", type=float, default=20, help="初筛营收下限（亿元）")
+    ap.add_argument("--min-profit-yoy", type=float, default=None,
+                    help="初筛净利同比下限（%%，默认关闭：不因当年业绩下滑砍掉好生意）")
     ap.add_argument("--page-size", type=int, default=50, help="翻页大小，>50 会被服务端截断")
     ap.add_argument("--max-gate", type=int, default=0, help="只精算前 N 只，0=全部")
     ap.add_argument("--workers", type=int, default=4, help="闸门并发数，>6 易被限流")
@@ -398,7 +424,8 @@ def main():
     rd = a.report_date or latest_annual_report()
 
     if a.stage in (None, 1):
-        cands = stage1(rd, a.min_roic, a.max_debt, a.min_rev, a.page_size, a.out_dir)
+        cands = stage1(rd, a.min_roic, a.max_debt, a.min_rev, a.page_size, a.out_dir,
+                       a.min_profit_yoy)
     else:
         cands = json.load(open(os.path.join(a.out_dir, OUT_CAND), encoding="utf-8"))["rows"]
 

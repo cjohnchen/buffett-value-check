@@ -11,7 +11,7 @@ A 股全市场巴菲特初筛（V5 配套，2026-12-06）
 
 粗筛门槛（操作化，非原信原话）：
   市值 ≥ 100 亿、加权ROE年化 ≥ 12% 且 ≤ 50%、毛利率 ≥ 25%、
-  净利同比 ≥ 0、每股经营现金流 > 0、PE(TTM) 5–30、PB ≤ 8
+  净利同比 ≥ 0（可选，默认不过滤）、每股经营现金流 > 0、PE(TTM) 5–30、PB ≤ 8
 """
 
 import json, math, re, time, csv, sys
@@ -134,7 +134,7 @@ def fetch_financials(report_date=None):
     return out
 
 
-def screen():
+def screen(min_profit_yoy=None):
     q = fetch_quotes()
     f = fetch_financials()
     rows = []
@@ -158,7 +158,8 @@ def screen():
             continue
         if gm < 25 or ocf_ps <= 0:
             continue
-        if pyoy is None or pyoy < 0:
+        # 同比过滤默认关闭：净利润当年下滑不等于生意变坏（老窖 2025 净利 −19.6% 曾被误杀）
+        if min_profit_yoy is not None and (pyoy is None or pyoy < min_profit_yoy):
             continue
         rows.append({
             "code": code, "name": name, "pe": pe, "pb": pb,
@@ -174,7 +175,7 @@ def screen():
 
 
 if __name__ == "__main__":
-    rs = screen()
+    rs = screen(min_profit_yoy=float(sys.argv[1]) if len(sys.argv) > 1 else None)
     print(f"初筛通过 {len(rs)} 只（报告期 {_used_rd['date'] or '未知'}，行情为最近收盘）\n")
     print(f"{'代码':<8}{'名称':<10}{'PE':>7}{'PB':>7}{'市值亿':>9}{'ROE年化':>9}{'毛利':>7}{'净利同比':>9}{'每股OCF':>9}")
     for r in rs[:60]:
