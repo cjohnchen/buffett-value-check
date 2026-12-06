@@ -1,0 +1,17 @@
+{
+  "name": "喜诗糖果（教学样例，数字取自 2007 年信）",
+  "years": [
+    {"year": 1972, "revenue": 30000000, "ebit": 5000000, "net_income": 2500000, "ocf": 3000000,
+     "capex": 200000, "depreciation": 200000, "receivables": 0, "inventory": 1200000,
+     "payables": 400000, "fixed_assets": 8000000, "goodwill": 0, "interest_debt": 0,
+     "equity": 8000000, "dividends": 0, "market_cap": 25000000, "price": 25},
+    {"year": 1990, "revenue": 150000000, "ebit": 38000000, "net_income": 19000000, "ocf": 21000000,
+     "capex": 1500000, "depreciation": 1000000, "receivables": 0, "inventory": 6000000,
+     "payables": 2000000, "fixed_assets": 20000000, "goodwill": 0, "interest_debt": 0,
+     "equity": 20000000, "dividends": 18000000, "market_cap": 300000000, "price": 150},
+    {"year": 2007, "revenue": 383000000, "ebit": 82000000, "net_income": 41000000, "ocf": 45000000,
+     "capex": 3000000, "depreciation": 2000000, "receivables": 0, "inventory": 12000000,
+     "payables": 4000000, "fixed_assets": 40000000, "goodwill": 0, "interest_debt": 0,
+     "equity": 40000000, "dividends": 40000000, "market_cap": 1200000000, "price": 300}
+  ]
+}
