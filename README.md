@@ -1,60 +1,139 @@
-# buffett-value-check
+# AI-Berkshire · 巴菲特选股体检（A 股版）
 
-一个按《巴菲特致股东信（1977—2024）》原始规则做的 OpenClaw / Agent Skill：
-对一只股票做「选股—持股—卖股」三段式体检，输出可执行结论（买/等/卖、仓位、安全边际价、证伪条件）。
+两个东西放在一个仓库里，都是 OpenClaw / Agent Skill：
 
-## 里面有什么
+| 目录 | 是什么 | 什么时候用 |
+|:-----|:-------|:----------|
+| `ai-berkshire/` | **五大师价值投资 Agent 投研系统 V5**：1 个调度器 + 20 个 Agent，先过巴菲特闸门一票否决，再跑 19 个维度打分 | 想系统看一只票的完整画像、拿一份带权重的报告 |
+| `buffett-value-check/` | **独立体检 skill**：只看《巴菲特致股东信（1977—2024）》的原始规则，选股四闸门、持股七问、卖出决策树 | 只想知道「这票按巴菲特的方法能不能买、该不该卖」 |
+
+`ai-berkshire/` 用的规则库和表模板，就是 `buffett-value-check/` 里那两份（`references/rules.md`、`references/templates.md`），内容同步。
+
+---
+
+## 一、ai-berkshire V5
+
+### V5 跟 V4 的区别：先排除，后打分
+
+V4 的 19 个 Agent 全是「给分」，不管多差的票跑完都能凑出一个四十来分——打分器没有淘汰权，结果就是一只不该买的票被 19 个维度找出 19 条理由。
+
+V5 在流水线最前面加了一道**一票否决闸门**（A20）：
+
+```
+A20 闸门（九条不买 + 四数硬门槛）
+  ├─ 否决 / 数据不足 → 直接出结论，不跑 A1—A19
+  └─ 通过 → 类A / 类B / 类C
+           ↓
+阶段一 行业筛选 A1—A4
+阶段二 公司评估 A5—A14
+阶段三 决策输出 A15 卖出决策树 → A16 仓位（受分类压制）→ A17 买点 → A18 监控 → A19 组合风控
+```
+
+### A20 判什么
+
+| 判什么 | 判据 | 后果 |
+|:------|:-----|:-----|
+| 四数硬门槛 | ROIC 中位数、增量资本回报、现金转换率、资本支出强度 | 分类 A/B/C，C 类不买 |
+| 九条不买清单中数据可判的 5 条 | 增长吞现金、高杠杆、利润不含金、增量回报过低、经营现金流为负 | 命中即否决 |
+| 九条中需人工核的 4 条 | 快速变化行业、依赖明星 CEO、管理层不诚实、靠增发活着、靠政策补贴 | 列出核查动作，不代劳 |
+| 仓位上限 | 类 A 25%、类 B 12%、类 C 0% | 压制 A16 的建议仓位 |
+| 折价门槛 | 类 A 八折、类 B 七折（操作化口径，非原话） | 写进结论 |
+
+金融股（银行/保险/证券/信托…）自动跳过「高杠杆」「现金转换」「烧钱」三条否决——负债是它们的原料，不是风险；估值仍走李录五分钟法看 PE/PB。
+
+### A15 走决策树，不设机械止损
+
+旧的 A15 按分数给 -8% / -12% / -15% 止损。这跟原信直接冲突：1987 年信里三只永久持股「即使明显高估也不卖」；1993 年信把「落袋为安不会破产」称为最糟糕的卖出理由。
+
+V5 改成四问：
+
+```
+Q1 三年内要用这笔钱？          是 → 卖（承认用错了钱）
+Q2 企业坏了吗（五个硬信号≥2）？ 是 → Q2a 全行业周期？是→不卖甚至加仓；否→一次卖完
+Q3 管理层失信？                是 → 立刻清仓
+Q4 价格超内在价值上沿？         是 → 分批卖 1/3—1/2（A 类不清仓）
+Q5 有明显更低估更确定的机会？    是 → 换（须过三道门槛）；否 → 不卖
+```
+
+价格止损只留给「破例仓（类 C）」：-12% 无条件走，且不许补仓摊薄。这不是价值判断，是交易纪律。
+
+### 两套算术，别用错
+
+| 脚本 | 场景 | 口径 |
+|:-----|:-----|:-----|
+| `scripts/buffett_core.py` | A 股日常（只有三张表摘要：净利/总资产/负债/OCF/CAPEX） | 税后 ROIC（优先用「总资产−流动负债」，缺流动负债则退化为净资产并标注「≈ROE」），门槛 15% / 8%；CAPEX÷OCF；增量回报 |
+| `scripts/buffett_check_offline.py` | 手里有完整报表（EBIT、折旧、应收、存货、应付） | 税前 ROIC，门槛 20% / 12%；CAPEX÷折旧；一美元测试 |
+
+`buffett_core.compute_from_rows(rows, mode="auto")` 也可以离线喂 JSON，有 EBIT 自动走完整口径。
+
+### 跑法
+
+```bash
+cd ai-berkshire
+
+# 只跑闸门（最快，先看该不该继续）
+python3 agents/agent_20_buffett_gate.py 600519 贵州茅台
+
+# 完整报告：闸门 → 19 个 Agent
+python3 scripts/orchestrator.py 600519 贵州茅台
+
+# 只看卖出决策树
+python3 agents/agent_15_exit_conditions.py
+```
+
+两个真实输出（2026-12-06）：
+
+- `600519 贵州茅台`：三期年报，ROIC 34.7%、现金转换 86%、资本支出强度 0.05、增量回报 25.7% → **类A 通过**，仓位上限 25%，折价门槛 20%，卖出结论「不卖——没有触发任何合法理由」。
+- `000001 平安银行`：ROE 9.0%、增量回报 -4.9% → **类C 否决**（第 9 条），调度器短路，报告结尾「0/19 Agents」。
+
+### 数据依赖
+
+`scripts/data_fetcher.py` 走腾讯 `qt.gtimg.cn` / 新浪 / 东方财富 `push2`；`scripts/emmx_bridge.py` 调本机 `em-mx-finance-data` skill（`~/.openclaw/skills/em-mx-finance-data/scripts/get_data.py`），带 24 小时缓存。
+
+- 没有 `em-mx-finance-data` 时，三张表取不到，闸门会输出「数据不足→放弃」而不是编一个结论。
+- 东方财富接口被限流时会自动降级；缺字段就少算，不补零、不猜。
+- 财务数据按报告期排序时以「年份 + 期次」解析（`年报/三季报/中报/一季报`）；混合期间时**停算增量回报**并标注警告，不用它下否决。
+
+### 一个踩过的坑（写在代码注释里）
+
+首次跑茅台时把「2024三季报」这类中文标签按字符串排序，季度报和年报混排，算出「增量回报 -86.6%」，当场误判否决。修复方式：`_period_key()` 解析期次、`is_annual()` 只取年报、混期停算。**数据算错时，结论必须是不给结论。**
+
+---
+
+## 二、buffett-value-check（独立体检）
+
+按原信规则做三段式体检，输出「买/等/卖 + 仓位 + 安全边际价 + 证伪条件」：
 
 ```
 buffett-value-check/
-├── SKILL.md                     # 触发条件 + 八步工作流（选股四闸门、持股七问、卖出决策树）
+├── SKILL.md                     # 触发条件 + 八步工作流
 ├── references/
-│   ├── rules.md                 # 原话与案例数字库（每条标年份，可回查原信）
+│   ├── rules.md                 # 原话与案例数字库，每条标年份
 │   └── templates.md             # 五张表：选股表、季度七问、持股卡、决策树、买卖日志
 └── scripts/
-    ├── buffett_check.py         # 四数计算：ROIC / 增量回报 / 现金转换 / 一美元测试 + A/B/C 分类
+    ├── buffett_check.py         # 四数计算 + A/B/C 分类（完整口径）
     └── sample.json              # 输入格式样例
 ```
 
+---
+
 ## 安装
 
-把 `buffett-value-check/` 放进你的 skills 目录：
-
 ```bash
-# OpenClaw 全局
+# 全局
+cp -r ai-berkshire ~/.openclaw/skills/
 cp -r buffett-value-check ~/.openclaw/skills/
-# 或者项目级
-cp -r buffett-value-check ./skills/
+
+# 或项目级
+cp -r ai-berkshire ./skills/
 ```
 
-目录里必须有 `SKILL.md`，frontmatter 只需 `name` 与 `description`。
+目录里必须有 `SKILL.md`（frontmatter 只要 `name` 与 `description`）。
 
-## 直接跑算术
+## 说明
 
-```bash
-python3 buffett-value-check/scripts/buffett_check.py buffett-value-check/scripts/sample.json
-python3 buffett-value-check/scripts/buffett_check.py my.csv --discount-A 0.20 --discount-B 0.30
-```
+- 所有规则都标了原信年份，案例数字取自原信，可回查；作者自认的错误也原样保留（比如错过沃尔玛、德克斯特鞋业、Tesco、卖出 Cap Cities 少赚 2.225 亿）。
+- 「A/B/C 分类」「八折/七折」「15% / 8%」这些阈值是**操作化口径**，原信只给原则不给数字，代码和文档里都注明了。
+- 这不是投资建议。工具只帮你把「凭什么买」和「错了怎么办」写清楚，不替你承担结果。
 
-输入字段（能填多少填多少，缺的留空/null）：
-
-`year, revenue, ebit, net_income, ocf, capex, depreciation, receivables, inventory, payables, current_assets, current_liab, fixed_assets, goodwill, interest_debt, equity, shares, dividends, eps, price, market_cap`
-
-口径固定，别每家公司换口径：
-
-- 投入资本 = (应收 + 存货 − 应付) + 固定资产净额 + 商誉
-- 税前 ROIC = EBIT ÷ 投入资本
-- 增量回报 = (期末 EBIT − 期初 EBIT) ÷ (期末投入资本 − 期初投入资本)
-- 现金转换率 = 经营现金流 ÷ 净利润
-
-输出会给出 A/B/C 分类、安全边际门槛和红灯项。数据少于 5 期时会先警告：结论只能当草稿。
-
-## 三条使用纪律
-
-1. 结论必须带四件事：分类、安全边际价、仓位、证伪条件。缺一件不算结论。
-2. 原话标年份，操作化口径要标明「非原话」。
-3. 不做宏观预测，不预测大盘点位。
-
-## 免责
-
-教学与研究用途，不构成投资建议。
+MIT License.
