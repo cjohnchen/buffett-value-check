@@ -164,7 +164,7 @@ class AIBerkshireOrchestrator:
                 
                 if a_id == "A6" and result.get('details'):
                     d = result['details']
-                    report.append(f"  品牌{d['brand_moat_score']}/25 | 效率{d['efficiency_moat_score']}/25 | 转换{d['switching_cost_moat_score']}/20 | 特许{d['franchise_moat_score']}/20 | 稳定性+{d['stability_bonus']}")
+                    report.append('  护城河细节: ' + ' | '.join(f'{k}={v}' for k, v in d.items()))
                 if a_id == "A8" and result.get('dimensions'):
                     d8 = result['dimensions']
                     report.append(f"  盈利{d8['profit_quality']['score']}/28 | 安全{d8['safety']['score']}/35 | 现金流{d8['cashflow_quality']['score']}/25 | 资产{d8['asset_quality']['score']}/12")

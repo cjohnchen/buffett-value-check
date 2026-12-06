@@ -1,10 +1,11 @@
-# AI-Berkshire A股版 — 五大师价值投资Agent投研系统 V5
+# AI-Berkshire A股版 — 五大师价值投资Agent投研系统 V5.1
 
 > **基于**：巴菲特·芒格·段永平·李录·费雪 五位大师方法论  
 > **运行平台**：OpenClaw  
 > **架构**：1个Orchestrator + 20个Agent Skills（V5 新增 A20 闸门）  
 > **数据源**：东方财富em-mx系列 + mootdx + 新浪腾讯实时行情  
 > **V4更新**：加权评分体系 + 李录五分钟估值法嵌入 + 真实增长率驱动 + 数据缓存层
+**V5.1更新**（2026-12-06）：新增**全市场选股漏斗** `screen_market.py` → `screen_deep.py`，回答"现在A股能选出哪些股"；修复行情/财务 join 与 PE 口径三处静默错误  
 **V5更新**（2026-12-06 融合 buffett-value-check）：**先排除后打分**——A20 巴菲特闸门一票否决（九条不买清单＋四数硬门槛＋A/B/C 分类）；A15 卖出条件改成四问决策树，取消机械价格止损；分类决定仓位上限；新增原话库与五张表；离线/在线两套算术脚本  
 
 ---
@@ -252,3 +253,43 @@ agents/agent_20_buffett_gate.py    # 闸门 Agent（一票否决）
 
 引用原话写结论时，先读 `references/buffett-rules.md`；要出表格时读 `references/buffett-templates.md`。
 
+
+---
+
+## V5.1 新增：全市场选股漏斗（2026-12-06）
+
+单票体检能答"这只怎么样"，答不了"现在能选哪些"。手动枚举板块必漏，逐只跑 gate 5800 只又要几小时。所以做两级漏斗：**先用能一次拉全的字段把面压窄，再对窄名单跑完整闸门。**
+
+### 第一级：`scripts/screen_market.py`（5581 只 → 130 只）
+
+```bash
+cd <skill>/scripts && python3 screen_market.py      # 输出 screen_out.json
+```
+
+- **行情/估值**：新浪 `Market_Center.getHQNodeData`，`node=hs_a`，num=100 翻页约 56 页，字段 `per` `pb` `mktcap` `nmc` `turnoverratio`
+- **财务**：东财 `datacenter-web.eastmoney.com/api/data/v1/get`，`reportName=RPT_LICO_FN_CPD`，
+  `filter=(REPORTDATE='2026-09-30')`，`pageSize=500` 约 12 页拿全 5843 家；
+  字段 `WEIGHTAVG_ROE`（加权ROE）、`XSMLL`（毛利率）、`MGJYXJJE`（每股经营现金流）、`SJLTZ`（净利同比）、`YSTZ`（营收同比）
+- **门槛（操作化口径，非原信原话）**：市值≥100亿、加权ROE年化（三季报×4/3）12%–50%、毛利率≥25%、每股经营现金流>0、净利同比≥0、PE(TTM) 5–30、PB≤8、剔除 ST/退/`*`
+
+### 第二级：`scripts/screen_deep.py`（前 N 只 → good / watch / drop）
+
+```bash
+python3 screen_deep.py 50        # 6 线程并行跑 gate + 250 日 K 线，输出 screen_deep_out.json
+```
+
+- 每只跑 `buffett_core.gate()`（三年年报→ROIC/现金转换/CAPEX强度/增量回报→A/B/C）
+- 同时拉腾讯 250 日 K 线算 `vs_ma60`、`from_high`、`r20`、`r60`
+- 分三组：**good**＝过闸门且站上 MA60；**watch**＝质量够但位置没修好；**drop**＝否决/类C
+
+### 三条坑（全是"静默返回空"，不报错，最坑）
+
+1. **新浪 JSON 不要先套正则补引号**：`re.sub(r"(\w+):", ...)` 会把 `"ticktime":"15:30:01"` 里的 `15:` 也改掉，`json.loads` 崩掉 → 返回空字典 → 初筛结果 0 只。正确做法是先 `json.loads`，失败才走正则。
+2. **两边 key 口径不同**：行情以 `sz002979` 为 key，财务以 `002979` 为 key，直接 `fin.get(code)` 永远 None。join 前先 `code = x["code"]`。
+3. **PE 口径必须统一**：新浪 `per` 与腾讯 `parts[39]` 差得远（东鹏 13.1 vs 17.0、药明 22.7 vs 17.5）。**最终名单一律用腾讯 PE(TTM)**，新浪只用于初筛。
+
+### 纪律
+
+- 筛出来的是**范围**，不是推荐。行业变化快、管理层是否失信、地缘/政策风险仍是人工四条，必须逐只核。
+- 周期股的低 PE 是周期高点算出来的，不是便宜（铝、煤、航运尤甚）。看到 PE 5–8 的周期股，先问"盈利是不是在顶部"。
+- 三季报 ROE×4/3 是粗算，写正式结论前要换完整年度核。

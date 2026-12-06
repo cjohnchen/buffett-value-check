@@ -10,7 +10,7 @@ import sys, json, os
 
 sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from scripts.data_fetcher import fetch_company_basic, fetch_income_data, fetch_cashflow_data, fetch_balance_data
-from agent_06_moat import match_industry_profile
+from agents.agent_06_moat import match_industry_profile
 
 def analyze_business_model(code, name, industry=""):
     """分析商业模式质量（v2支持行业分类）"""

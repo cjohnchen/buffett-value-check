@@ -14,6 +14,21 @@ HEADERS = {
     "Referer": "https://finance.sina.com.cn"
 }
 
+
+def _sym(code):
+    """统一成腾讯/东财要的带市场前缀代码：600519→sh600519，002979→sz002979"""
+    c = str(code).strip().lower().replace(".", "")
+    if c.startswith(("sh", "sz", "bj")):
+        return c
+    if c.startswith(("6", "9")):
+        return "sh" + c
+    if c.startswith(("0", "2", "3")):
+        return "sz" + c
+    if c.startswith(("4", "8")):
+        return "bj" + c
+    return c
+
+
 def _fetch(url, timeout=10):
     """通用网络请求"""
     try:
@@ -25,7 +40,7 @@ def _fetch(url, timeout=10):
 
 def _parse_gtimg(code):
     """拉取腾讯行情数据，返回dict"""
-    url = f"https://web.sqt.gtimg.cn/q={code}"
+    url = f"https://qt.gtimg.cn/q={_sym(code)}"
     text = _fetch(url)
     if not text:
         return None
@@ -37,59 +52,80 @@ def _parse_gtimg(code):
         parts = text.split('~')
         if len(parts) < 50:
             return None
+        # 腾讯 gtimg 字段位（实测核对 2026-12-06）：
+        # 3现价 4昨收 5开 33高 34低 37成交额(万) 38换手 39PE(TTM) 43振幅
+        # 44流通市值(亿) 45总市值(亿) 46PB 47涨停价 48跌停价
+        def f(i):
+            return float(parts[i]) if len(parts) > i and parts[i] not in ("", None) else None
         return {
             "name": parts[1],
             "code": parts[2],
-            "price": float(parts[3]) if parts[3] else None,
-            "yclose": float(parts[4]) if parts[4] else None,
-            "open": float(parts[5]) if parts[5] else None,
-            "volume": int(parts[6]) if parts[6] else None,
-            "amount": float(parts[37]) if parts[37] else None,
-            "high": float(parts[33]) if parts[33] else None,
-            "low": float(parts[34]) if parts[34] else None,
-            "pct_change": float(parts[32]) if parts[32] else None,
-            "turnover_rate": float(parts[38]) if parts[38] else None,
-            "pe_dynamic": float(parts[52]) if len(parts) > 52 and parts[52] else None,
-            "pe_ttm": float(parts[52]) if len(parts) > 52 and parts[52] else None,  # TTM PE
-            "mkt_cap": float(parts[45]) if len(parts) > 45 and parts[45] else None,
-            "pb": float(parts[47]) if len(parts) > 47 and parts[47] else None,
-            "dividend_yield": float(parts[43]) if len(parts) > 43 and parts[43] else None,
-            "high_52w": float(parts[40]) if len(parts) > 40 and parts[40] else None,
-            "low_52w": float(parts[41]) if len(parts) > 41 and parts[41] else None,
+            "price": f(3),
+            "yclose": f(4),
+            "open": f(5),
+            "volume": int(parts[6]) if len(parts) > 6 and parts[6] else None,
+            "amount": f(37),
+            "high": f(33),
+            "low": f(34),
+            "pct_change": f(32),
+            "turnover_rate": f(38),
+            "pe_ttm": f(39),
+            "pe_dynamic": f(39),
+            "amplitude": f(43),
+            "float_mkt_cap": f(44),
+            "mkt_cap": f(45),
+            "pb": f(46),
+            "limit_up": f(47),
+            "limit_down": f(48),
+            "dividend_yield": None,   # 腾讯该接口不提供股息率
+            "high_52w": None,         # 不猜，需要另取 K 线
+            "low_52w": None,
         }
     except:
         return None
 
 def _parse_eastmoney(code):
-    """拉取东方财富基本面数据"""
-    # 统一代码格式：去掉前缀
-    clean_code = code.replace("sz", "").replace("sh", "").replace(".", "")
-    market = 1 if code.startswith("sh") or code.startswith("6") else 0
+    """拉取东方财富基本面数据（主站被限流时自动切 delay 节点）"""
+    sym = _sym(code)
+    market = 1 if sym.startswith("sh") else 0
+    clean_code = sym[2:]
     secid = f"{market}.{clean_code}"
-    
-    url = f"https://push2.eastmoney.com/api/qt/stock/get?invt=2&fltt=2&secid={secid}&fields=f43,f44,f45,f46,f47,f48,f57,f58,f60,f84,f85,f86,f162,f168,f169,f170,f171,f20,f21,f235,f116,f117,f100,f292"
-    try:
-        req = Request(url, headers={
-            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
-            "Referer": "https://quote.eastmoney.com/"
-        })
-        with urlopen(req, timeout=10) as resp:
-            data = json.loads(resp.read().decode('utf-8'))
-            if data.get('data'):
-                d = data['data']
-                return {
-                    "name": d.get('f84', ''),
-                    "code": d.get('f57', ''),
-                    "price": d.get('f43'),
-                    "pct_change": d.get('f170'),
-                    "pe_dynamic": d.get('f162'),
-                    "total_mkt_cap": d.get('f20'),
-                    "turnover_rate": d.get('f168'),
-                    "amount": d.get('f48'),
-                    "volume": d.get('f47'),
-                }
-    except:
-        pass
+    fields = ("f43,f44,f45,f46,f47,f48,f57,f58,f60,f84,f85,f86,f162,f168,f169,f170,"
+              "f171,f20,f21,f235,f116,f117,f100,f292")
+    for host in ("push2.eastmoney.com", "push2delay.eastmoney.com"):
+        url = f"https://{host}/api/qt/stock/get?invt=2&fltt=2&secid={secid}&fields={fields}"
+        try:
+            req = Request(url, headers={
+                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+                "Referer": "https://quote.eastmoney.com/"
+            })
+            with urlopen(req, timeout=10) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+            d = (data or {}).get("data")
+            if not d:
+                continue
+            return {
+                "name": d.get("f58") or d.get("f84") or "",
+                "code": d.get("f57") or clean_code,
+                "price": d.get("f43"),
+                "pct_change": d.get("f170"),
+                "open": d.get("f46"),
+                "high": d.get("f44"),
+                "low": d.get("f45"),
+                "yclose": d.get("f60"),
+                "pe_dynamic": d.get("f162"),
+                "pe_ttm": d.get("f164"),
+                "pb": d.get("f167"),
+                "turnover_rate": d.get("f168"),
+                "amount": d.get("f48"),
+                "volume": d.get("f47"),
+                "mkt_cap": round((d.get("f116") or 0) / 1e8, 2) if d.get("f116") else None,
+                "total_mkt_cap": d.get("f20"),
+                "high_52w": d.get("f174"),
+                "low_52w": d.get("f175"),
+            }
+        except Exception:
+            continue
     return None
 
 # ====== 公用导出函数 ======
