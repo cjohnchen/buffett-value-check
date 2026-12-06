@@ -78,26 +78,26 @@ def compute_from_rows(rows, mode="auto"):
         has_ebit = any(_n(r.get("ebit")) is not None for r in rows)
         mode = "full" if has_ebit else "approx"
 
-    cap_basis = {"name": "净资产(≈ROE)", "note": "缺流动负债，退化为净资产口径"}
+    cap_basis = {"name": "总资产−流动负债", "note": "标准投入资本口径"}
 
     def ic(r):
-        if mode == "full":
-            nwc = (_n(r.get("receivables")) or 0) + (_n(r.get("inventory")) or 0) - (_n(r.get("payables")) or 0)
-            fa = _n(r.get("fixed_assets")) or 0
-            gw = _n(r.get("goodwill")) or 0
-            v = nwc + fa + gw
-            return v if v > 0 else None
-        ta, cl, eq = _n(r.get("total_assets")), _n(r.get("current_liab")), _n(r.get("equity"))
-        if ta is not None and cl is not None:
-            cap_basis["name"] = "总资产−流动负债"
-            cap_basis["note"] = "标准投入资本口径"
-            v = ta - cl
-            return v if v > 0 else None
-        if eq is not None and eq > 0:
-            return eq
-        return None
+        """投入资本 = 总资产 − 流动负债（无息负债不占资本）
 
-    roics, ccs, cap_int = [], [], []
+        旧实现用「应收+存货−应付+固定+商誉」，对柏楚电子、同花顺这类轻资产公司
+        会漏掉现金与大部分净资产，分母塌缩到几亿元，ROIC 虚高到 300%+。
+        现统一按总资产−流动负债；缺失时回退「净资产+有息负债」。
+        """
+        ta, cl = _n(r.get("total_assets")), _n(r.get("current_liab"))
+        if ta is not None and cl is not None:
+            v = ta - cl
+            if v > 0:
+                return v
+        eq = _n(r.get("equity")) or 0
+        idea = _n(r.get("interest_debt")) or 0
+        v = eq + idea
+        return v if v > 0 else None
+
+    roics, ccs, cap_int, cap_ocf = [], [], [], []
     for r in rows:
         cap = ic(r)
         base = _n(r.get("ebit")) if mode == "full" else _n(r.get("net_income"))
@@ -108,6 +108,9 @@ def compute_from_rows(rows, mode="auto"):
             ccs.append(ocf / ni)
         capex = _n(r.get("capex"))
         if capex is not None:
+            # 否决条款 4 固定看「资本支出÷经营现金流」，不随口径漂移
+            if ocf and ocf > 0:
+                cap_ocf.append(capex / ocf)
             if mode == "full" and _n(r.get("depreciation")):
                 cap_int.append(capex / _n(r.get("depreciation")))
             elif ocf and ocf > 0:
@@ -129,13 +132,14 @@ def compute_from_rows(rows, mode="auto"):
 
     m = {
         "mode": mode,
-        "capital_basis": cap_basis["name"] if mode != "full" else "投入资本(应收+存货−应付+固定+商誉)",
+        "capital_basis": cap_basis["name"],
         "capital_note": cap_basis["note"] if mode != "full" else "",
         "periods": len(rows),
         "roic_median": _median(roics),
         "roic_series": [round(x, 4) for x in roics],
         "cash_conv_median": _median(ccs),
         "capex_intensity_median": _median(cap_int),
+        "capex_to_ocf_median": _median(cap_ocf),
         "incremental_return": inc_ret,
         "span": f"{a.get('year')}…{b.get('year')}",
         "basis": a.get("basis", "unknown"),
@@ -165,7 +169,19 @@ def discount_for(cls):
 
 # ===== 口径二：从 A 股三张表摘要取数 =====
 def loads_from_fetcher(code):
-    """从 data_fetcher 拉三张表摘要 → 统一 rows（单位：亿元）"""
+    """取数 → 统一 rows（单位：亿元）
+
+    优先走东方财富直连（近 10 年年报，含 EBIT / 折旧，可走税前 full 口径）；
+    失败再退回「三张表摘要拼接」的旧路径（approx 口径）。
+    """
+    try:
+        from scripts.eastmoney_fundamentals import fetch_annual_reports
+        rows = fetch_annual_reports(code, years=10)
+        if len(rows) >= 2:
+            return rows
+    except Exception:
+        pass
+
     from scripts.data_fetcher import fetch_income_data, fetch_balance_data, fetch_cashflow_data
     inc = fetch_income_data(code) or []
     bal = fetch_balance_data(code) or []
@@ -229,7 +245,7 @@ def veto_items(rows, m, industry="", name=""):
     fin = is_financial(industry, name)
     last = rows[-1] if rows else {}
     # 4 号：高成长但烧钱（CAPEX/OCF > 1，或经营现金流为负）
-    ci = m.get("capex_intensity_median")
+    ci = m.get("capex_to_ocf_median")
     if ci is not None and ci > 1.0 and not fin:
         hits.append({"no": 4, "type": "增长吞现金", "evidence": f"资本支出/经营现金流中位数 {ci:.2f} > 1.0"})
     if not fin and _n(last.get("ocf")) is not None and _n(last.get("ocf")) < 0:
@@ -255,14 +271,44 @@ def veto_items(rows, m, industry="", name=""):
     return hits
 
 
-def gate(code, mode="approx", industry="", name=""):
-    """一票否决 + 分类 + 折价门槛。返回 dict，调用方据此决定是否继续跑 19 个 Agent。"""
+def gate(code, mode="auto", industry="", name=""):
+    """一票否决 + 分类 + 折价门槛。返回 dict，调用方据此决定是否继续跑 19 个 Agent。
+
+    mode="auto"：有 EBIT 走 full（税前 20%/12%），否则退 approx（税后 15%/8%）。
+    """
     try:
         rows = loads_from_fetcher(code)
     except Exception as e:
         return {"code": code, "ok": False, "error": f"取数失败: {e}"}
     if len(rows) < 2:
         return {"code": code, "ok": False, "error": "财务数据不足 2 期，闸门无法判定（结论应视为放弃）"}
+
+    # 金融业：负债是原料不是杠杆，ROIC / 增量资本回报口径不成立 → 不用 A/B/C 硬判
+    fin = is_financial(industry, name) or rows[-1].get("industry_type") in ("bank", "insurance", "security")
+    if fin:
+        last = rows[-1]
+        eq, ni, ta = _n(last.get("equity")), _n(last.get("net_income")), _n(last.get("total_assets"))
+        roe = round(ni / eq, 4) if (eq and ni is not None) else None
+        roa = round(ni / ta, 4) if (ta and ni is not None) else None
+        return {
+            "code": code,
+            "ok": True,
+            "mode": "financial",
+            "periods": len(rows),
+            "span": f"{rows[0].get('year')}…{last.get('year')}",
+            "basis": "annual",
+            "financial": True,
+            "class": None,
+            "discount_required": None,
+            "veto": [],
+            "metrics": {"roe_latest": roe, "roa_latest": roa,
+                        "roic_median": None, "income_median": None,
+                        "capex_intensity_median": None, "capex_to_ocf_median": None,
+                        "incremental_return": None},
+            "verdict": "金融业→转人工（ROIC 口径不适用）",
+            "note": "银行/保险/券商的负债是经营原料而非杠杆，ROIC 与增量资本回报门槛不成立。"
+                    "请改用 PB、ROE、不良率、拨备覆盖率与净息差判断，本闸门不给 A/B/C。",
+        }
 
     m = compute_from_rows(rows, mode=mode)
     veto = veto_items(rows, m, industry, name)
@@ -282,7 +328,7 @@ def gate(code, mode="approx", industry="", name=""):
     return {
         "code": code,
         "ok": True,
-        "mode": mode,
+        "mode": m["mode"],
         "periods": m["periods"],
         "span": m["span"],
         "basis": m.get("basis"),
@@ -293,6 +339,7 @@ def gate(code, mode="approx", industry="", name=""):
             "roic_median": None if m["roic_median"] is None else round(m["roic_median"], 4),
             "income_median": None if m["cash_conv_median"] is None else round(m["cash_conv_median"], 4),
             "capex_intensity_median": None if m["capex_intensity_median"] is None else round(m["capex_intensity_median"], 3),
+            "capex_to_ocf_median": None if m.get("capex_to_ocf_median") is None else round(m["capex_to_ocf_median"], 3),
             "incremental_return": None if m["incremental_return"] is None else round(m["incremental_return"], 4),
         },
         "class": cls,
@@ -300,7 +347,10 @@ def gate(code, mode="approx", industry="", name=""):
         "veto": veto,
         "verdict": verdict,
         "note": ("⚠ 仅有混期数据（季度/年报混排），增量回报已停算，结论只能当草稿；请补齐年报。" if mixed else "")
-                + "approx 口径为税后 ROIC 近似，门槛 15%/8%；full 口径为税前 20%/12%。折价为操作化口径，非原信原话。",
+                + ("full 口径：税前 ROIC 门槛 20%/12%，投入资本 = 应收 + 存货 − 应付 + 固定 + 商誉；否决条款 4 固定看资本支出÷经营现金流。"
+                   if m["mode"] == "full" else
+                   "approx 口径：税后 ROIC 近似，门槛 15%/8%，资本支出÷经营现金流。")
+                + "折价为操作化口径，非原信原话。",
     }
 
 

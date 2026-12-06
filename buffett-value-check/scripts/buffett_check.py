@@ -76,19 +76,21 @@ def load(path):
 
 
 def invested_capital(r):
-    nwc = 0.0
-    have_nwc = False
-    if r["receivables"] is not None or r["inventory"] is not None or r["payables"] is not None:
-        ar = r["receivables"] or 0.0
-        inv = r["inventory"] or 0.0
-        ap = r["payables"] or 0.0
-        nwc = ar + inv - ap
-        have_nwc = True
-    fa = r["fixed_assets"] or 0.0
-    gw = r["goodwill"] or 0.0
-    if not have_nwc and fa == 0.0 and gw == 0.0:
-        return None
-    return nwc + fa + gw
+    """投入资本 = 总资产 − 流动负债（无息负债不占用资本）
+
+    旧实现用「应收+存货−应付+固定+商誉」，对轻资产公司会漏掉现金与大部分净资产，
+    分母塌缩导致 ROIC 虚高（柏楚电子曾算到 373%，茅台算到 145%）。
+    现统一按总资产−流动负债；字段缺失时回退「净资产+有息负债」。
+    """
+    ta, cl = r.get("total_assets"), r.get("current_liab")
+    if ta is not None and cl is not None:
+        v = ta - cl
+        if v > 0:
+            return v
+    eq = r.get("equity") or 0.0
+    idebt = r.get("interest_debt") or 0.0
+    v = eq + idebt
+    return v if v > 0 else None
 
 
 def fmt(x, pct=False, nd=1):
@@ -213,8 +215,11 @@ def main():
     flags = []
     if med(ccs) is not None and med(ccs) < 0.70:
         flags.append("⚠ 现金转换率中位数 <70%：利润含金量低，查应收/存货")
-    if med(capds) is not None and med(capds) > 1.5:
-        flags.append("⚠ 资本支出/折旧 >1.5 倍：赚的钱要不断投回去，扣分")
+    # capex/折旧 只反映「资产更新压力」；轻资产公司折旧极少，单看倍数会误报
+    # （如茅台 capex 31 亿/折旧 22 亿 = 1.4 倍，但只占营收 1.8%，并非吞现金）。
+    capex_rev = (b["capex"] / b["revenue"]) if (b["capex"] is not None and b["revenue"]) else None
+    if med(capds) is not None and med(capds) > 1.5 and (capex_rev is None or capex_rev >= 0.05):
+        flags.append("⚠ 资本支出/折旧 >1.5 倍且占营收 ≥5%：赚的钱要不断投回去，扣分")
     if inc is not None and inc != float("inf") and inc < 0.10:
         flags.append("⚠ 增量资本回报 <10%：增长在毁损价值（1992 年信）")
     if od is not None and od < 0.80:

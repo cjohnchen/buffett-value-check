@@ -40,13 +40,32 @@ def buffett_gate(code, name="", industry=""):
         out["manual_check"] = MANUAL_ITEMS
         return out
 
+    # 金融业：ROIC 口径不成立，只给 ROE/ROA 参考，不给 A/B/C
+    if g.get("mode") == "financial":
+        m = g["metrics"]
+        roe, roa = m.get("roe_latest"), m.get("roa_latest")
+        out["verdict"] = g["verdict"]
+        out["class"] = None
+        out["position_cap"] = 0.0
+        out["manual_check"] = MANUAL_ITEMS
+        out["metrics_line"] = (
+            f"最新 ROE {'—' if roe is None else f'{roe*100:.1f}%'}"
+            f"，ROA {'—' if roa is None else f'{roa*100:.2f}%'}"
+        )
+        out["summary"] = (
+            f"闸门结论：{g['verdict']}。{out['metrics_line']}"
+            f"（{g['span']} 共 {g['periods']} 期）。" + g.get("note", "") + " 仓位上限 0%。"
+        )
+        return out
+
     m, veto, cls = g["metrics"], g["veto"], g["class"]
+    roic_label = "税前 ROIC" if g.get("mode") == "full" else "税后 ROIC(近似)"
     lines = []
-    lines.append(f"税前/税后 ROIC 中位数 {m['roic_median']*100:.1f}%" if m["roic_median"] is not None else "ROIC 算不出")
+    lines.append(f"{roic_label} 中位数 {m['roic_median']*100:.1f}%" if m["roic_median"] is not None else "ROIC 算不出")
     if m["income_median"] is not None:
         lines.append(f"现金转换率 {m['income_median']*100:.0f}%")
-    if m["capex_intensity_median"] is not None:
-        lines.append(f"资本支出强度 {m['capex_intensity_median']:.2f}")
+    if m.get("capex_to_ocf_median") is not None:
+        lines.append(f"资本支出/经营现金流 {m['capex_to_ocf_median']:.2f}")
     if m["incremental_return"] is not None:
         ir = m["incremental_return"]
         lines.append("增量回报 ∞（几乎没多投钱）" if ir >= 90 else f"增量回报 {ir*100:.1f}%")

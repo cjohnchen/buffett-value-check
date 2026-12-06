@@ -158,23 +158,78 @@ def fetch_price_data(code):
     """拉取股价数据"""
     return _parse_gtimg(code)
 
+# ====== 三张表：东方财富直连优先，emmx 兜底 ======
+# 原实现只依赖 ~/.openclaw/skills/em-mx-finance-data，环境里没装就整条数据层失效。
+# 现改为直连东方财富公开接口（10 年年报，含 EBIT/折旧），emmx 仅作兜底。
+
+def _annual_rows(code):
+    """取东方财富年报 rows（亿元），失败返回 []"""
+    try:
+        from scripts.eastmoney_fundamentals import fetch_annual_reports
+        return fetch_annual_reports(code, years=10)
+    except Exception:
+        return []
+
+
 def fetch_income_data(code):
-    """拉取利润表概览数据（最近5期）—— 通过emmx桥接"""
-    from scripts.emmx_bridge import fetch_income_data_emmx
-    clean = code.replace("sz", "").replace("sh", "")
-    return fetch_income_data_emmx(clean)
+    """利润表概览（近 10 年年报）：report_date / revenue / profit / roe"""
+    rows = _annual_rows(code)
+    if rows:
+        return [{
+            "report_date": f"{r['year']}-12-31",
+            "revenue": r.get("revenue"),
+            "profit": r.get("net_income"),
+            "gross_margin": None,
+            "roe": None,
+        } for r in rows]
+
+    try:
+        from scripts.emmx_bridge import fetch_income_data_emmx
+        clean = code.replace("sz", "").replace("sh", "")
+        return fetch_income_data_emmx(clean)
+    except Exception:
+        return []
+
 
 def fetch_balance_data(code):
-    """拉取资产负债表数据（最近5期）—— 通过emmx桥接"""
-    from scripts.emmx_bridge import fetch_balance_data_emmx
-    clean = code.replace("sz", "").replace("sh", "")
-    return fetch_balance_data_emmx(clean)
+    """资产负债表（近 10 年年报）：总资产/总负债/流动/商誉/净资产"""
+    rows = _annual_rows(code)
+    if rows:
+        return [{
+            "report_date": f"{r['year']}-12-31",
+            "total_assets": r.get("total_assets"),
+            "total_liab": r.get("total_liab"),
+            "current_assets": r.get("current_assets"),
+            "current_liab": r.get("current_liab"),
+            "goodwill": r.get("goodwill"),
+            "net_assets": r.get("equity"),
+        } for r in rows]
+
+    try:
+        from scripts.emmx_bridge import fetch_balance_data_emmx
+        clean = code.replace("sz", "").replace("sh", "")
+        return fetch_balance_data_emmx(clean)
+    except Exception:
+        return []
+
 
 def fetch_cashflow_data(code):
-    """拉取现金流量表数据（最近5期）—— 通过emmx桥接"""
-    from scripts.emmx_bridge import fetch_cashflow_data_emmx
-    clean = code.replace("sz", "").replace("sh", "")
-    return fetch_cashflow_data_emmx(clean)
+    """现金流量表（近 10 年年报）：经营现金流/资本支出"""
+    rows = _annual_rows(code)
+    if rows:
+        return [{
+            "report_date": f"{r['year']}-12-31",
+            "operating_cf": r.get("ocf"),
+            "capex": r.get("capex"),
+            "depreciation": r.get("depreciation"),
+        } for r in rows]
+
+    try:
+        from scripts.emmx_bridge import fetch_cashflow_data_emmx
+        clean = code.replace("sz", "").replace("sh", "")
+        return fetch_cashflow_data_emmx(clean)
+    except Exception:
+        return []
 
 def fetch_sector_data(code):
     """拉取所属行业/板块数据"""
@@ -198,3 +253,4 @@ if __name__ == "__main__":
     if val:
         for k, v in val.items():
             print(f"  {k}: {v}")
+

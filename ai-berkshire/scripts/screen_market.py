@@ -72,7 +72,30 @@ def fetch_quotes():
 
 
 # ---------- 2. 最新报告期业绩（东财 datacenter） ----------
-def fetch_financials(report_date="2026-09-30"):
+# 报告期不能写死：写死会在新一期披露后静默用旧数据，且财报空窗期整表为空。
+_used_rd = {"date": ""}
+
+
+def latest_report_date():
+    """RPT_LICO_FN_CPD 中最新一期报告日（按 REPORTDATE 倒序取一条）"""
+    url = ("https://datacenter-web.eastmoney.com/api/data/v1/get?"
+           "reportName=RPT_LICO_FN_CPD&columns=REPORTDATE"
+           "&pageNumber=1&pageSize=1&sortColumns=REPORTDATE&sortTypes=-1"
+           "&source=WEB&client=WEB")
+    txt = get(url)
+    try:
+        j = json.loads(txt or "{}")
+        d = ((j.get("result") or {}).get("data") or [{}])[0]
+        return str(d.get("REPORTDATE", ""))[:10]
+    except Exception:
+        return ""
+
+
+def fetch_financials(report_date=None):
+    report_date = report_date or latest_report_date()
+    _used_rd["date"] = report_date
+    if not report_date:
+        return {}
     out = {}
     page = 1
     cols = ("SECURITY_CODE,SECURITY_NAME_ABBR,BASIC_EPS,TOTAL_OPERATE_INCOME,YSTZ,"
@@ -152,7 +175,7 @@ def screen():
 
 if __name__ == "__main__":
     rs = screen()
-    print(f"初筛通过 {len(rs)} 只（报告期 2026-09-30，行情为最近收盘）\n")
+    print(f"初筛通过 {len(rs)} 只（报告期 {_used_rd['date'] or '未知'}，行情为最近收盘）\n")
     print(f"{'代码':<8}{'名称':<10}{'PE':>7}{'PB':>7}{'市值亿':>9}{'ROE年化':>9}{'毛利':>7}{'净利同比':>9}{'每股OCF':>9}")
     for r in rs[:60]:
         print(f"{r['code']:<8}{r['name']:<10}{r['pe']:>7.1f}{r['pb']:>7.2f}{r['mkt_cap']:>9.1f}"

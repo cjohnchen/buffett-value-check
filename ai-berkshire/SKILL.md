@@ -1,10 +1,16 @@
-# AI-Berkshire A股版 — 五大师价值投资Agent投研系统 V5.1
+---
+name: ai-berkshire
+description: "A 股五大师价值投资投研系统 V5.2：1 个调度器 + 20 个 Agent，先过巴菲特闸门（九条不买 + 四数硬门槛，一票否决）再跑 19 维度打分；三段式全市场选股漏斗（初筛→闸门→估值分档）。当用户要求「AI-Berkshire 分析某只 A 股」「用护城河/管理层/逆向扫描/商业模式等 Agent 看某票」「出一份完整投研报告」「用这个 skill 选股」「看组合风控与仓位」时使用。"
+---
+
+# AI-Berkshire A股版 — 五大师价值投资Agent投研系统 V5.2
 
 > **基于**：巴菲特·芒格·段永平·李录·费雪 五位大师方法论  
 > **运行平台**：OpenClaw  
 > **架构**：1个Orchestrator + 20个Agent Skills（V5 新增 A20 闸门）  
 > **数据源**：东方财富em-mx系列 + mootdx + 新浪腾讯实时行情  
 > **V4更新**：加权评分体系 + 李录五分钟估值法嵌入 + 真实增长率驱动 + 数据缓存层
+**V5.2更新**（2026-12-06）：新增**三段式选股漏斗** `screen_funnel.py`（初筛→闸门→估值分档），把实战踩到的口径坑固化进脚本：现价 PE、一美元测试窗口自适应、B股/北交所/发行中代码清洗、金融股转人工；`screen_market` 报告期改为自动探测（原写死 2026-09-30）；修腾讯 K 线 WAF 与北交所 `920xxx` 代码误判  
 **V5.1更新**（2026-12-06）：新增**全市场选股漏斗** `screen_market.py` → `screen_deep.py`，回答"现在A股能选出哪些股"；修复行情/财务 join 与 PE 口径三处静默错误  
 **V5更新**（2026-12-06 融合 buffett-value-check）：**先排除后打分**——A20 巴菲特闸门一票否决（九条不买清单＋四数硬门槛＋A/B/C 分类）；A15 卖出条件改成四问决策树，取消机械价格止损；分类决定仓位上限；新增原话库与五张表；离线/在线两套算术脚本  
 
@@ -67,11 +73,25 @@ AI-Berkshire把五位价值投资大师的方法论封装成19个独立的Agent�
 |:---------|:-----|:-----|
 | A股行情 | 腾讯gtimg | HTTP API |
 | 日K线/均线 | 腾讯gtimg | HTTP API |
-| 财务数据 | 东方财富em-mx-finance-data | Skill调用 |
-| 涨停/板块 | 东方财富em-mx-stocks-screener | Skill调用 |
-| 新闻/公告 | 东方财富em-mx-finance-search | Skill调用 |
+| **财务数据（10年年报）** | **东方财富 datacenter 公开接口** | **HTTP API，直连** |
+| **年末市值** | **东方财富估值表 + 腾讯历史K线** | **HTTP API，直连** |
+| 涨停/板块 | 东方财富em-mx-stocks-screener | Skill调用（可选） |
+| 新闻/公告 | 东方财富em-mx-finance-search | Skill调用（可选） |
 | 实时报价 | 新浪hq.sinajs.cn | HTTP API |
 | 行业/概念板块 | 东方财富push2 | HTTP API |
+
+> **财务数据已改为直连，不再强制依赖 `em-mx-finance-data` skill。**
+> 由 `scripts/eastmoney_fundamentals.py` 实现：利润表 / 资产负债表 / 现金流量表 / 分红 / 年末市值，
+> 覆盖近 10 年，自动识别「通用工商企业」与「银行 / 保险 / 券商」三套金融报表模板，24 小时本地缓存。
+> 金融股（负债即经营原料）不走 ROIC 口径，闸门只给 ROE / ROA 并转人工判断。
+> `emmx_bridge.py` 降为兜底（仅在直连失败时尝试），缺失也不会中断取数。
+
+```bash
+# 单独查看某只票的十年财务底稿
+python3 scripts/eastmoney_fundamentals.py 600519
+# 导出为 buffett-value-check 可直接吃的 JSON
+python3 scripts/eastmoney_fundamentals.py 600519 --json > 600519.json
+```
 
 ---
 
@@ -172,11 +192,11 @@ V2 直接从财务数据读营收增速、净利增速、三年CAGR、毛利率�
 
 ### 数据缓存
 
-emmx_bridge 每次调东方财富 skill 需要 subprocess 启动 + 120秒超时，同样的票跑十几个 Agent 时就反复拉。
+财务数据一次拉 10 年年报 + 市值，同一只票跑十几个 Agent 会反复请求。
 
-V2 加入 JSON 缓存：同一 query 24 小时内命中缓存直接返回，不再重新 subprocess。
+现由 `eastmoney_fundamentals.py` 统一缓存：以股票代码 + 年数为 key，24 小时内命中直接返回，不再重复请求。
 
-缓存目录：`skills/ai-berkshire/cache/`
+缓存目录：`skills/ai-berkshire/cache/`（文件名 `em_annual_v2_<代码>_<年数>.json`）
 
 ---
 
@@ -247,6 +267,7 @@ Q5 有更低估更确定的机会且过三道门槛？ → 是：换；否：不
 references/buffett-rules.md        # 原话库：按选/持/卖/错误分十节，每条标年份
 references/buffett-templates.md    # 五张表：一页纸选股表、季度七问、持股卡、决策树、买卖日志
 scripts/buffett_core.py            # A股近似口径四数 + veto + 分类（供 A20/orchestrator）
+scripts/screen_funnel.py           # V5.2 三段式全市场漏斗：初筛→闸门→估值分档
 scripts/buffett_check_offline.py   # 完整口径四数（离线/手工输入）
 agents/agent_20_buffett_gate.py    # 闸门 Agent（一票否决）
 ```
@@ -278,7 +299,7 @@ cd <skill>/scripts && python3 screen_market.py      # 输出 screen_out.json
 python3 screen_deep.py 50        # 6 线程并行跑 gate + 250 日 K 线，输出 screen_deep_out.json
 ```
 
-- 每只跑 `buffett_core.gate()`（三年年报→ROIC/现金转换/CAPEX强度/增量回报→A/B/C）
+- 每只跑 `buffett_core.gate()`（10 年年报→ROIC/现金转换/CAPEX强度/增量回报→A/B/C）
 - 同时拉腾讯 250 日 K 线算 `vs_ma60`、`from_high`、`r20`、`r60`
 - 分三组：**good**＝过闸门且站上 MA60；**watch**＝质量够但位置没修好；**drop**＝否决/类C
 
@@ -287,9 +308,54 @@ python3 screen_deep.py 50        # 6 线程并行跑 gate + 250 日 K 线，输�
 1. **新浪 JSON 不要先套正则补引号**：`re.sub(r"(\w+):", ...)` 会把 `"ticktime":"15:30:01"` 里的 `15:` 也改掉，`json.loads` 崩掉 → 返回空字典 → 初筛结果 0 只。正确做法是先 `json.loads`，失败才走正则。
 2. **两边 key 口径不同**：行情以 `sz002979` 为 key，财务以 `002979` 为 key，直接 `fin.get(code)` 永远 None。join 前先 `code = x["code"]`。
 3. **PE 口径必须统一**：新浪 `per` 与腾讯 `parts[39]` 差得远（东鹏 13.1 vs 17.0、药明 22.7 vs 17.5）。**最终名单一律用腾讯 PE(TTM)**，新浪只用于初筛。
+4. **ROIC 分母不能只算营运资本**：早期实现用「应收+存货−应付+固定+商誉」作投入资本，对柏楚电子、同花顺这类轻资产公司会漏掉现金与大部分净资产，分母塌到几亿元，ROIC 虚高到 373%（茅台也被算成 145%）。已改为 **总资产 − 流动负债**，缺失时回退「净资产 + 有息负债」；修正后茅台 42%、柏楚 18.8%。`buffett_core.py` 与 `buffett-value-check/buffett_check.py` 已同步。
 
 ### 纪律
 
 - 筛出来的是**范围**，不是推荐。行业变化快、管理层是否失信、地缘/政策风险仍是人工四条，必须逐只核。
 - 周期股的低 PE 是周期高点算出来的，不是便宜（铝、煤、航运尤甚）。看到 PE 5–8 的周期股，先问"盈利是不是在顶部"。
 - 三季报 ROE×4/3 是粗算，写正式结论前要换完整年度核。
+
+---
+
+## V5.2 新增：三段式选股漏斗 `screen_funnel.py`（2026-12-06）
+
+V5.1 的两级漏斗回答的是"质量够不够 + 现在位置好不好"，但中间断了一截：**初筛用季度快照、终选用年末市值，PE 与一美元测试口径不统一**；而且 `screen_market` 的「净利同比≥0、毛利率≥25%」是硬砍，2026-12 实测把当年净利微降的茅台、苏泊尔整批删掉了。
+
+V5.2 用一个脚本把三段串起来，每一段都落盘，可断点续跑：
+
+```bash
+cd <skill>/scripts
+python3 screen_funnel.py                 # 全流程：331 只 → 闸门 → 甲/乙/观察
+python3 screen_funnel.py --stage 1       # 只初筛（约 6 次请求，20 秒）
+python3 screen_funnel.py --stage 2 --max-gate 40   # 只精算前 40 只
+python3 screen_funnel.py --stage 3       # 只对 funnel_gate.json 做估值
+```
+
+| 段 | 做什么 | 口径 | 产出 |
+|:--|:--|:--|:--|
+| 1 初筛 | 东财 `RPT_F10_FINANCE_MAINFINADATA`，条件过滤**在服务端下推** | `(REPORT_DATE='2025-12-31')(ROIC>12)(ZCFZL<70)(PARENTNETPROFIT>0)(TOTALOPERATEREVE>20亿)`，pageSize 50 | `funnel_candidates.json` |
+| 2 闸门 | 每只跑 `buffett_core.gate()`，10 年年报 | A20 九条否决 + 四数硬门槛 + A/B/C；金融股转人工 | `funnel_gate.json` |
+| 3 估值 | 现价 PE、股息率、一美元测试 | PE=现价×总股本÷净利；一美元用**年末市值**与**区间留存** | `funnel_final.json` + `funnel_report.md` |
+
+分档定义：**甲档**＝无否决 + PE≤35 + 增量回报≥12% + 现金转化≥70% + ROIC≥12% + 一美元≥1 + capex≤OCF；**乙档**＝无否决但有单项不达标（逐项列在"不达标项"）；**观察**＝被否决或数据不足。
+
+### 五个口径坑（都会静默出错，不报错）
+
+1. **PE 必须用现价**：年末市值÷净利会把"2025 年涨了 3 倍"的公司算成便宜。实时价走腾讯 `qt.gtimg.cn` 批量 40 只一请求，`parts[3]` 是价。
+2. **一美元测试窗口要 ≥5 年**：次新股只有 2–3 年市值序列，比值噪声极大（见过 -0.3 与 +40 同现）。脚本对窗口 <5 年直接不判定并标"窗口不足"；基期落在最早可得年时另标"基期可能含上市当年，比值偏高"。
+3. **候选池必须洗**：`RPT_F10_FINANCE_MAINFINADATA` 会混进 B 股（900xxx/200xxx）、新三板（`.NQ`）、发行中代码（A25xxx）。只留 `^\d{6}$`、剔 900/200、同名代码按 SH>SZ>BJ 去重，否则名单里会冒出"动力B股"。
+4. **ROIC>80% 基本是分母塌了**：重组收益、营收断崖（金科 115%）、轻资产都会顶高。初筛保留但打 `roic_warn`，最终以闸门重算的中位数为准。
+5. **北交所 `920xxx` 以 9 开头**：按"9→沪市"会拼成 `sh920819`，K 线永远取不到。`normalize_code()` 已优先判 `92` 前缀为 BJ。
+
+### 2026-12 实测漏斗（可作基准）
+
+`14062 只全市场 → 331 只初筛（ROIC>12）→ 244 只（ROIC>15）→ 145 只可判 → 28 只无否决 → 14 只资本配置全项可验证`
+
+与 V5.1 官方漏斗交叉验证：甲档 14 只里 8 只双方都入选；官方多纳安克创新（现金转化 0.18）、迎驾贡酒（0.62），本漏斗因"利润没变成现金"拦下；本漏斗多纳茅台、苏泊尔，因官方硬门槛要求净利同比≥0。**两种口径的差异要如实写进报告，不要只报自己那份。**
+
+### 纪律（选股场景专用）
+
+- 名单是**范围**不是推荐：白酒敞口、单一年度净利下滑、PE 分位 90% 这类问题只能人工看。
+- 周期股低 PE 是盈利顶部算出来的；PE 5–8 的煤/铝/航运先问"是不是在顶部"。
+- 金融股不套 ROIC（负债是原料不是杠杆），脚本直接转人工，用 PB/ROE/不良率/净息差判。

@@ -6,7 +6,6 @@ V2: 加入24小时缓存，避免重复subprocess调用
 """
 
 import subprocess, json, os, re, time
-import pandas as pd
 
 EMMX_SCRIPT = os.path.expanduser("~/.openclaw/skills/em-mx-finance-data/scripts/get_data.py")
 CACHE_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "cache")
@@ -50,11 +49,18 @@ def _call_emmx(query):
     if cached_xlsx and os.path.exists(cached_xlsx):
         return cached_xlsx, cached_desc
     """调用em-mx-finance-data skill"""
-    result = subprocess.run(
-        ["python3", EMMX_SCRIPT, "--query", query],
-        capture_output=True, text=True, timeout=120,
-        cwd=os.path.expanduser("~/openclaw/workspace")
-    )
+    if not os.path.exists(EMMX_SCRIPT):
+        return None, None
+    cwd = os.path.expanduser("~/openclaw/workspace")
+    if not os.path.isdir(cwd):
+        cwd = os.path.dirname(EMMX_SCRIPT)
+    try:
+        result = subprocess.run(
+            ["python3", EMMX_SCRIPT, "--query", query],
+            capture_output=True, text=True, timeout=120, cwd=cwd
+        )
+    except Exception:
+        return None, None
     output = result.stdout.strip()
     xlsx_path = None
     desc_path = None
@@ -72,6 +78,7 @@ def _call_emmx(query):
 
 def fetch_income_data_emmx(code):
     """用em-mx拉利润表数据"""
+    import pandas as pd
     clean = code.replace("sz", "").replace("sh", "")
     query = f"{clean}.SZ最近3年的营业收入、净利润、毛利率、净资产收益率ROE"
     xlsx, desc = _call_emmx(query)
@@ -115,6 +122,7 @@ def fetch_income_data_emmx(code):
 
 def fetch_balance_data_emmx(code):
     """用em-mx拉资产负债表数据"""
+    import pandas as pd
     clean = code.replace("sz", "").replace("sh", "")
     query = f"{clean}.SZ最近3年的总资产、总负债、流动资产、流动负债、商誉、净资产"
     xlsx, desc = _call_emmx(query)
@@ -153,6 +161,7 @@ def fetch_balance_data_emmx(code):
 
 def fetch_cashflow_data_emmx(code):
     """用em-mx拉现金流量表数据"""
+    import pandas as pd
     clean = code.replace("sz", "").replace("sh", "")
     query = f"{clean}.SZ最近3年的经营活动现金流净额、资本支出"
     xlsx, desc = _call_emmx(query)

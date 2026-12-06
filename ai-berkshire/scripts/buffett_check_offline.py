@@ -214,8 +214,12 @@ def main():
     flags = []
     if med(ccs) is not None and med(ccs) < 0.70:
         flags.append("⚠ 现金转换率中位数 <70%：利润含金量低，查应收/存货")
-    if med(capds) is not None and med(capds) > 1.5:
-        flags.append("⚠ 资本支出/折旧 >1.5 倍：赚的钱要不断投回去，扣分")
+    # capex/折旧 只反映「资产更新压力」；轻资产公司折旧极少，单看倍数会误报
+    # （如茅台 capex 31 亿/折旧 22 亿 = 1.4 倍，但只占营收 1.8%，并非吞现金）。
+    # 因此加一道绝对强度约束：资本支出占营收 ≥5% 才视为「要不断投钱」。
+    capex_rev = (b["capex"] / b["revenue"]) if (b["capex"] is not None and b["revenue"]) else None
+    if med(capds) is not None and med(capds) > 1.5 and (capex_rev is None or capex_rev >= 0.05):
+        flags.append("⚠ 资本支出/折旧 >1.5 倍且占营收 ≥5%：赚的钱要不断投回去，扣分")
     if inc is not None and inc != float("inf") and inc < 0.10:
         flags.append("⚠ 增量资本回报 <10%：增长在毁损价值（1992 年信）")
     if od is not None and od < 0.80:

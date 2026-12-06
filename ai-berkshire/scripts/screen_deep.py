@@ -10,26 +10,46 @@ A 股巴菲特初筛 · 第二层：对初筛名单跑完整闸门 + 位置判�
 用法：python3 screen_deep.py [N=50]
 """
 
-import json, sys, os, math
+import json, sys, os, math, time
 from concurrent.futures import ThreadPoolExecutor
 import requests
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from scripts.buffett_core import gate
+from scripts.eastmoney_fundamentals import normalize_code
 
 
 def klines(sym, n=250):
-    try:
-        u = f"https://web.ifzq.gtimg.cn/appstock/app/fqkline/get?param={sym},day,,,{n},qfq"
-        d = requests.get(u, timeout=12).json()["data"][sym]
-        k = d.get("qfqday") or d.get("day")
-        return [(x[0], float(x[1]), float(x[2]), float(x[3]), float(x[4])) for x in k]
-    except Exception:
-        return []
+    """250 日日线。优先前复权；被腾讯 WAF 拦（回 HTML / 501）就退回不复权端点。
+
+    两个坑：requests 默认 UA 会被 waf.tencent.com 直接 501；
+    web.ifzq.gtimg.cn 反复调用后会被封，ifzq.gtimg.cn/appstock/app/kline/kline 仍可用。
+    不复权在除权日有缺口，MA 偏差 1~3%，只作位置参考，不参与闸门判定。
+    """
+    urls = [
+        f"https://web.ifzq.gtimg.cn/appstock/app/fqkline/get?param={sym},day,,,{n},qfq",
+        f"https://ifzq.gtimg.cn/appstock/app/kline/kline?param={sym},day,,,{n}",
+    ]
+    hdr = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+           "Referer": "https://gu.qq.com/"}
+    for u in urls:
+        for _ in range(2):
+            try:
+                r = requests.get(u, timeout=12, headers=hdr)
+                if r.status_code != 200 or not r.text.lstrip().startswith("{"):
+                    break                      # WAF 页面，换下一个端点
+                d = r.json()["data"][sym]
+                k = d.get("qfqday") or d.get("day")
+                if k:
+                    return [(x[0], float(x[1]), float(x[2]), float(x[3]), float(x[4])) for x in k]
+            except Exception:
+                time.sleep(0.6)
+    return []
 
 
 def position(code, mkt="", price=None):
-    sym = code if code.startswith(("sh", "sz", "bj")) else (("sh" if code.startswith(("6", "9")) else "sz") + code)
+    # 别自己猜前缀：北交所 4/8 开头会被错拼成 sz，导致 K 线永远取不到
+    sym = code if code.startswith(("sh", "sz", "bj")) else normalize_code(code)[2]
     ks = klines(sym)
     if len(ks) < 60:
         return {}
