@@ -208,6 +208,78 @@ def latest_quarter_yoy(code):
     return None, None
 
 
+def quarter_annualize(code):
+    """用最新季报把「当年」归母净利年化，替代滞后的年报基数。
+
+    为什么必须做：年报次年 4 月才披露，12 月定价时最新年报已滞后 9 个月。
+    格力 2025 年报净利 290 亿，2026 三季报年化只有 233 亿——用年报算，
+    折价从 49.6% 虚增到 54.5%；福耀反向差 8 个点（17.8%→9.3%）。
+
+    年化方法（优先保留季节性）：
+      比例法  est = 当年累计 × (去年全年 / 去年同期累计)
+              去年 Q4 盈利、四季分布稳定的公司用这个，最贴近真实
+      加Q4法  est = 当年累计 + 去年 Q4
+              去年 Q4 亏损（大秦 2025Q4 = −3.2 亿）或比例异常时用，
+              避免把负值当比例外推
+      季均摊  est = 当年累计 × 12 / 月数
+              上面两种算出与季均摊偏离 >50%（季节结构断了）时兜底
+
+    返回 None（无需年化：年报已覆盖该年 / 数据不足）或 dict。
+    """
+    pl = _sina_statement(code, "ProfitStatement")
+    dates = _dates(pl)
+    idx = {d: i for i, d in enumerate(dates)}
+    arr = _pick(pl, ["归属于母公司所有者的净利润", "五、净利润", "净利润"])
+
+    # 最新一期非年报（dates 倒序，第一个即是）
+    cur = None
+    for d in dates:
+        if re.fullmatch(r"\d{8}", d) and not d.endswith("1231"):
+            cur = d
+            break
+    if not cur:
+        return None
+
+    y = cur[:4]
+    if (y + "1231") in idx:          # 该年年报已出，季报不再领先，无需年化
+        return None
+
+    f_key = str(int(y) - 1) + "1231"
+    q_key = str(int(y) - 1) + cur[4:]
+    if f_key not in idx or q_key not in idx:
+        return None
+
+    q_now = _f(arr, idx[cur]) / 1e8
+    q_prev = _f(arr, idx[q_key]) / 1e8
+    f_prev = _f(arr, idx[f_key]) / 1e8
+    if q_now <= 0 or q_prev <= 0 or f_prev <= 0:
+        return None
+
+    q4_prev = f_prev - q_prev
+    ratio = f_prev / q_prev
+    est, method = q_now * ratio, "比例法"
+    if q4_prev <= 0 or not (0.85 <= ratio <= 1.60):
+        est, method = q_now + max(0.0, q4_prev), "加Q4法"
+
+    months = int(cur[4:6])
+    flat = q_now * 12.0 / months
+    if est > 0 and abs(est / flat - 1) > 0.50:
+        est, method = flat, "季均摊（季节异常）"
+
+    # 上年年报同比：用来识别「崩盘年」，这类年份的年化基数不可靠
+    f2_key = str(int(y) - 2) + "1231"
+    yoy_annual = None
+    if f2_key in idx:
+        f_prev2 = _f(arr, idx[f2_key]) / 1e8
+        if f_prev2 > 0:
+            yoy_annual = f_prev / f_prev2 - 1
+
+    return {"span": cur, "est_yi": round(est, 1), "q_now_yi": round(q_now, 1),
+            "q_prev_yi": round(q_prev, 1), "f_prev_yi": round(f_prev, 1),
+            "q4_prev_yi": round(q4_prev, 1), "method": method,
+            "months": months, "yoy_annual": yoy_annual}
+
+
 # ---------------- 所有者收益 ----------------
 def owner_earnings(code, years=6):
     """所有者收益 = 净利 + max(0, D&A中位 − 维护性capex中位)，维护性capex = min(capex中位, D&A中位)
@@ -344,6 +416,18 @@ def value_one(code, rt, rf, erp_list=(4.0, 5.0, 6.0)):
     base = (mid5 + latest) / 2.0          # 双向：既不迷信最新年，也不无视它
     div = abs(latest / mid5 - 1) if mid5 else 0.0
 
+    # ★ 季报叠加：年报滞后 9 个月时，用最新季报把「最新年」换成年化值。
+    # owner 与净利的差额（D&A 调整项）在年度上是固定值，不随季报缩放，直接加回。
+    ann = quarter_annualize(code)
+    base_mode, latest_eff = "年报%s" % flows[0][0], latest
+    if ann and ann["est_yi"] > 0:
+        adj = latest - flows[0][1]            # owner − 净利
+        latest_eff = ann["est_yi"] + adj
+        if latest_eff > 0:
+            base = (mid5 + latest_eff) / 2.0
+            div = abs(latest_eff / mid5 - 1) if mid5 else 0.0
+            base_mode = "季报年化%s" % ann["span"][:6]
+
     if base <= 0:
         return {"code": code, "name": name, "status": "SKIP", "why": "所有者收益非正"}
 
@@ -379,27 +463,43 @@ def value_one(code, rt, rf, erp_list=(4.0, 5.0, 6.0)):
 
     qtr, qyoy = latest_quarter_yoy(code)
     stale = qyoy is not None and qyoy < -0.25
+    # 上年崩盘年（净利腰斩 40%+）：年化基准建立在异常低（或异常高）的基数上，
+    # 五粮液 2025 净利 −71.9%，2026 年化 134 亿看似恢复，但只有 2024 年 318 亿的 42%。
+    # 这种情况模型不给行动信号，交给人判断是「一次性出清」还是「中枢下移」。
+    crash = bool(ann and ann.get("yoy_annual") is not None and ann["yoy_annual"] < -0.40)
 
     if mos is None:
         zone = "无法判定"
     elif mos >= 30:
-        # 年报基数还在高位、季报已经大幅下滑时，不许给「击球区」这种行动信号
-        zone = ("待确认（季报 -%.0f%%，基数过期）" % (-qyoy * 100)) if stale else "击球区（折价≥30%）"
+        # 只有「便宜」的结论才需要降级：上年崩盘或季报大幅下滑时，
+        # 折价是拿异常基数算出来的，不给行动信号。高估的结论不受影响。
+        if crash:
+            zone = "待确认（上年 %+.0f%%，年化基准不可靠）" % (ann["yoy_annual"] * 100)
+        elif stale:
+            zone = "待确认（季报 -%.0f%%，基数过期）" % (-qyoy * 100)
+        else:
+            zone = "击球区（折价≥30%）"
     elif mos >= 15:
-        zone = "接近（折价15-30%）"
+        zone = ("待确认（上年 %+.0f%%，年化基准不可靠）" % (ann["yoy_annual"] * 100)) if crash \
+            else ("待确认（季报 -%.0f%%，基数过期）" % (-qyoy * 100)) if stale \
+            else "接近（折价15-30%）"
     elif mos >= 0:
         zone = "合理偏上"
     else:
         zone = "高估"
 
-    # 两处诚实报警：模型不替人判断是周期底还是永久衰退，只把分歧摆出来
+    # 诚实报警：模型不替人判断是周期底还是永久衰退，只把分歧摆出来
     cautions = []
     if div > 0.40:
         cautions.append("基数分歧 %.0f%%（最新 %.1f 亿 vs 5年中位 %.1f 亿），"
                         "须人工判定是周期波动还是趋势性下滑"
-                        % (div * 100, latest, mid5))
+                        % (div * 100, latest_eff, mid5))
+    if ann:
+        cautions.append("基准=%s（%s：%d 月累计 %.1f 亿 → 年化 %.1f 亿，去年Q4 %.1f 亿）"
+                        % (base_mode, ann["method"], ann["months"],
+                           ann["q_now_yi"], ann["est_yi"], ann["q4_prev_yi"]))
     if stale:
-        cautions.append("最新季报 %s 净利同比 %.0f%%，年报基数可能已高估，结论打折看"
+        cautions.append("最新季报 %s 净利同比 %.0f%%，年化后仍可能高估，结论打折看"
                         % (qtr, qyoy * 100))
     caution = "；".join(cautions)
 
@@ -408,6 +508,11 @@ def value_one(code, rt, rf, erp_list=(4.0, 5.0, 6.0)):
 
     return {"code": code, "name": name, "status": "OK", "price": price,
             "shares_yi": round(shares, 2), "base_owner_yi": round(base, 1),
+            "base_mode": base_mode, "latest_eff_yi": round(latest_eff, 1),
+            "ann_method": ann["method"] if ann else None,
+            "ann_span": ann["span"] if ann else None,
+            "ann_est_yi": ann["est_yi"] if ann else None,
+            "ann_yoy": round(ann["yoy_annual"] * 100, 1) if (ann and ann.get("yoy_annual") is not None) else None,
             "mid5_owner_yi": round(mid5, 1), "latest_owner_yi": round(latest, 1),
             "divergence": round(div * 100, 1), "caution": caution,
             "net_debt": nd, "minority": minority, "absorb_deposit": absorb,
@@ -469,11 +574,13 @@ def main():
     print("\n口径明细（PE 仅交叉验证，不作内在价值）：")
     for r in rows:
         if r["status"] == "OK":
-            print("  %s %s  PE=%s  owner近5年=%s亿  base=%.1f亿(中位%.1f/最新%.1f)"
-                  "  净债=%.1f 少数=%.1f  g1=%.1f%%(营收%.1f%%/净利%.1f%%)" % (
+            print("  %s %s  PE=%s  owner近5年=%s亿  base=%.1f亿 [%s]"
+                  " (中位%.1f/年报最新%.1f/本次采用%.1f)  净债=%.1f 少数=%.1f"
+                  "  g1=%.1f%%(营收%.1f%%/净利%.1f%%)" % (
                       r["code"], r["name"], r["pe"], r["owner5"], r["base_owner_yi"],
-                      r["mid5_owner_yi"], r["latest_owner_yi"], r["net_debt"],
-                      r["minority"], r["g1"], r["g_rev"], r["g_np"]))
+                      r.get("base_mode", "年报"), r["mid5_owner_yi"],
+                      r["latest_owner_yi"], r.get("latest_eff_yi", r["latest_owner_yi"]),
+                      r["net_debt"], r["minority"], r["g1"], r["g_rev"], r["g_np"]))
             if r.get("caution"):
                 print("     ⚠ %s" % r["caution"])
 
