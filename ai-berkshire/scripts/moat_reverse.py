@@ -118,6 +118,13 @@ def main():
             r["name"] = q.get("name", "")
         r["mos"], r["zone"] = judge(r["price"], r["mid"])
         r["action"] = action_of(r["zone"], r["dyn"], r["status"])
+        # 判定列必须与状态列一致：清单已标「待确认 / 仅参考」的，
+        # 不许在判定列继续显示「击球区」——两列矛盾会让人只看前者。
+        r["zone_disp"] = r["zone"]
+        if "待确认" in r["status"]:
+            r["zone_disp"] = "待确认"
+        elif "仅参考" in r["status"] or "不适用" in r["status"]:
+            r["zone_disp"] = "仅参考"
 
     print("机制清单核价（%d 只，清单：%s）" % (len(rows), os.path.basename(args.watch)))
     print("=" * 118)
@@ -125,14 +132,14 @@ def main():
           ("代码", "名称", "现价", "合理中", "折价%", "判定", "动态", "行动", "状态"))
     print("-" * 118)
 
-    order = {"击球区": 0, "接近": 1, "合理偏上": 2, "高估": 3, "无法判定": 4}
-    for r in sorted(rows, key=lambda x: (order.get(x["zone"], 9), -(x["mos"] or -999))):
+    order = {"击球区": 0, "接近": 1, "待确认": 2, "仅参考": 3, "合理偏上": 4, "高估": 5, "无法判定": 6}
+    for r in sorted(rows, key=lambda x: (order.get(x["zone_disp"], 9), -(x["mos"] or -999))):
         if r["mos"] is None:
             print("%-8s %-8s %s" % (r["code"], r["name"], "无合理价（见清单说明）"))
             continue
         print("%-8s %-8s %7.2f %7.1f %+8.1f %-6s %-6s %-22s %s" % (
             r["code"], r["name"], r["price"], r["mid"], r["mos"],
-            r["zone"], r["dyn"], r["action"], r["status"]))
+            r["zone_disp"], r["dyn"], r["action"], r["status"]))
 
     # 口径失效的（资源型/待确认/不适用）不进「击球区」统计——它们的折价是算法产物
     hits = [r for r in rows if r["zone"] == "击球区" and not r["action"].startswith("不给")]

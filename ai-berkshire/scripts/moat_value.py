@@ -208,6 +208,158 @@ def latest_quarter_yoy(code):
     return None, None
 
 
+def _quarter_singles(code, limit=8):
+    """把累计报表拆成单季，返回 [(报告期, 单季归母净利亿元), ...] 按时间倒序。
+
+    单季 = 本期累计 − 上期累计（Q1 直接取；Q4 = 全年 − 前三季）。
+    只取能算出单季的报告期（缺上期累计的跳过）。
+    """
+    pl = _sina_statement(code, "ProfitStatement")
+    dates = _dates(pl)
+    idx = {d: i for i, d in enumerate(dates)}
+    arr = _pick(pl, ["归属于母公司所有者的净利润", "五、净利润", "净利润"])
+    if not arr:
+        return []
+
+    def acc(d):
+        i = idx.get(d)
+        if i is None:
+            return None
+        v = _f(arr, i)
+        return v / 1e8 if v is not None else None
+
+    out = []
+    for d in dates:
+        if not re.fullmatch(r"\d{8}", d):
+            continue
+        y, md = d[:4], d[4:]
+        cur = acc(d)
+        if cur is None:
+            continue
+        if md == "0331":
+            s = cur
+        else:
+            pm = {"0630": "0331", "0930": "0630", "1231": "0930"}.get(md)
+            prev = acc(y + pm) if pm else None
+            if prev is None:
+                continue
+            s = cur - prev
+        out.append((d, s))
+        if len(out) >= limit:
+            break
+    return out
+
+
+def ttm_net_profit(code):
+    """最近四个单季之和（TTM，亿元）。返回 (值, 截止期) 或 (None, None)。
+
+    为什么 TTM 优于「比例法年化」：TTM 是**真实发生**的四个季度，零假设；
+    比例法假设「今年 Q4 与去年 Q4 同比例」，遇到季节性/周期拐点就偏。
+    实测海螺 TTM 45.5 亿 vs 比例法 35.3 亿（差 28.9%，比例法把去年 Q4
+    的 18.1 亿当成常态放大成悲观值）；万华反向，TTM 190.3 vs 214.2（差 −11.2%）。
+    """
+    qs = _quarter_singles(code, 4)
+    if len(qs) < 4:
+        return None, None
+    return sum(v for _, v in qs), qs[0][0]
+
+
+def recent_quarters(code, n=3):
+    """拆出最近 n 个**单季**归母净利及同比，看趋势而不只看累计。
+
+    为什么必须拆：中国财报是累计口径，累计同比会把最新一季的失速藏起来。
+    - 格力 2026 前三季累计 −19.5%，看着还行；拆开 Q3 单季 **−43.3%**，
+      Q1 +3.0%、Q2 −15.4%、Q3 −43.3%，是逐季恶化。
+    - 五粮液累计 **+50%**，拆开 Q3 单季 **−48.2%**，低基数反弹已经结束。
+    只报累计，等于把「正在变差」说成「在恢复」。
+
+    单季 = 本期累计 − 上一期累计（Q1 直接取；Q4 = 全年 − 前三季）。
+    返回按时间正序的列表；数据不全返回 []。
+    """
+    singles = dict(_quarter_singles(code, max(n + 4, 8)))
+    if not singles:
+        return []
+
+    def acc_of(d):
+        """某报告期的累计归母净利（亿元），只用于算累计同比。"""
+        pl = _sina_statement(code, "ProfitStatement")
+        dates = _dates(pl)
+        arr = _pick(pl, ["归属于母公司所有者的净利润", "五、净利润", "净利润"])
+        if d not in dates:
+            return None
+        v = _f(arr, dates.index(d))
+        return v / 1e8 if v is not None else None
+
+    qs = []
+    for d, s in sorted(singles.items(), reverse=True):
+        if len(qs) >= n:
+            break
+        py = str(int(d[:4]) - 1) + d[4:]
+        ps = singles.get(py)
+        yoy = (s / ps - 1) if (ps is not None and ps > 0) else None
+        a_now, a_prev = acc_of(d), acc_of(py)
+        acc_yoy = (a_now / a_prev - 1) if (a_now and a_prev and a_prev > 0) else None
+        qs.append({
+            "quarter": "%sQ%d" % (d[:4], {"0331": 1, "0630": 2, "0930": 3, "1231": 4}[d[4:]]),
+            "single_yi": round(s, 2),
+            "prev_single_yi": round(ps, 2) if ps is not None else None,
+            "yoy": yoy, "acc_yoy": acc_yoy,
+        })
+
+    return list(reversed(qs))       # 时间正序：旧 → 新
+
+
+def quarter_trend(code, n=3):
+    """把最近 n 个单季同比压成一个趋势标签 + 一句可读说明。
+
+    只描述事实，不替人判断「周期还是衰退」：
+      单季急跌  最新单季同比 < −30%，且比累计同比还差 10 个点以上
+      连续下滑  三个单季同比全为负
+      加速      最新单季同比 > +20% 且高于上一季
+      连续增长  三个单季同比全为正
+      波动      其余
+    """
+    qs = recent_quarters(code, n)
+    if len(qs) < 2:
+        return {"label": "数据不足", "detail": "", "qs": qs,
+                "last_yoy": None, "last_drop": False, "decel": False}
+
+    yoys = [q["yoy"] for q in qs if q["yoy"] is not None]
+    if not yoys:
+        return {"label": "无同比", "detail": "", "qs": qs,
+                "last_yoy": None, "last_drop": False, "decel": False}
+
+    last = qs[-1]["yoy"]
+    last_acc = qs[-1]["acc_yoy"]
+    detail = " · ".join(
+        "%s %+.0f%%" % (q["quarter"], q["yoy"] * 100) if q["yoy"] is not None
+        else "%s n/a" % q["quarter"] for q in qs)
+
+    if last is None:
+        label, drop = "无同比", False
+    else:
+        gap = (last_acc - last) if last_acc is not None else 0.0
+        # 单季跌破 −30%，或跌破 −25% 且比累计差 15 个点以上（累计在掩盖失速）
+        drop = last < -0.30 or (last < -0.25 and gap >= 0.15)
+        if last < -0.30 and gap >= 0.10:
+            label = "单季急跌"
+        elif all(y < 0 for y in yoys):
+            label = "连续下滑"
+        elif last > 0.20 and len(yoys) >= 2 and last > yoys[-2]:
+            label = "单季加速"
+        elif all(y > 0 for y in yoys):
+            label = "连续增长"
+        else:
+            label = "波动"
+
+    return {"label": label, "detail": detail, "qs": qs,
+            "last_yoy": last, "last_drop": drop,
+            # 减速：最新单季同比比上一季低 30 个点以上。还没跌到「急跌」阈值，
+            # 但动能已经掉头（吉比特 +83%→+59%→−13%、涛涛 +105%→+42%→+2%）。
+            # 不降级，只标注——这类公司常常是「还没坏，但已经在坏的路上」。
+            "decel": bool(len(yoys) >= 2 and (yoys[-2] - yoys[-1]) > 0.30)}
+
+
 def quarter_annualize(code):
     """用最新季报把「当年」归母净利年化，替代滞后的年报基数。
 
@@ -416,17 +568,23 @@ def value_one(code, rt, rf, erp_list=(4.0, 5.0, 6.0)):
     base = (mid5 + latest) / 2.0          # 双向：既不迷信最新年，也不无视它
     div = abs(latest / mid5 - 1) if mid5 else 0.0
 
-    # ★ 季报叠加：年报滞后 9 个月时，用最新季报把「最新年」换成年化值。
-    # owner 与净利的差额（D&A 调整项）在年度上是固定值，不随季报缩放，直接加回。
+    # ★ 季报叠加：年报滞后 9 个月，用「最近四个单季之和（TTM）」替换最新年。
+    # 优先 TTM（真实发生、零假设），TTM 不足时退回比例法年化。
     ann = quarter_annualize(code)
+    ttm, ttm_span = ttm_net_profit(code)
     base_mode, latest_eff = "年报%s" % flows[0][0], latest
-    if ann and ann["est_yi"] > 0:
-        adj = latest - flows[0][1]            # owner − 净利
-        latest_eff = ann["est_yi"] + adj
-        if latest_eff > 0:
-            base = (mid5 + latest_eff) / 2.0
-            div = abs(latest_eff / mid5 - 1) if mid5 else 0.0
-            base_mode = "季报年化%s" % ann["span"][:6]
+    adj = latest - flows[0][1]            # owner − 净利（D&A 调整项，年度固定值）
+    if ttm and ttm > 0:
+        cand = ttm + adj
+        if cand > 0:
+            latest_eff, base_mode = cand, "TTM至%s" % ttm_span[:6]
+    elif ann and ann["est_yi"] > 0:
+        cand = ann["est_yi"] + adj
+        if cand > 0:
+            latest_eff, base_mode = cand, "比例年化%s" % ann["span"][:6]
+    if latest_eff > 0 and not base_mode.startswith("年报"):
+        base = (mid5 + latest_eff) / 2.0
+        div = abs(latest_eff / mid5 - 1) if mid5 else 0.0
 
     if base <= 0:
         return {"code": code, "name": name, "status": "SKIP", "why": "所有者收益非正"}
@@ -468,21 +626,30 @@ def value_one(code, rt, rf, erp_list=(4.0, 5.0, 6.0)):
     # 这种情况模型不给行动信号，交给人判断是「一次性出清」还是「中枢下移」。
     crash = bool(ann and ann.get("yoy_annual") is not None and ann["yoy_annual"] < -0.40)
 
+    # ★ 最近三季单季拆解：累计同比会把最新一季的失速藏起来
+    # （格力累计 −19.5%，Q3 单季 −43.3%；五粮液累计 +50%，Q3 单季 −48.3%）。
+    qt = quarter_trend(code, 3)
+    shock = bool(qt.get("last_drop"))
+
+    def degrade_why():
+        """降级理由，只作用于「便宜」的两档。按严重程度取最高优先级一条。"""
+        if crash:
+            return "上年 %+.0f%%，年化基准不可靠" % (ann["yoy_annual"] * 100)
+        if stale:
+            return "累计季报 -%.0f%%，基数过期" % (-qyoy * 100)
+        if shock:
+            q_last = qt["qs"][-1]
+            return "单季 %s %+.0f%%，累计在掩盖失速" % (q_last["quarter"], qt["last_yoy"] * 100)
+        return None
+
+    why = degrade_why()
     if mos is None:
         zone = "无法判定"
     elif mos >= 30:
-        # 只有「便宜」的结论才需要降级：上年崩盘或季报大幅下滑时，
-        # 折价是拿异常基数算出来的，不给行动信号。高估的结论不受影响。
-        if crash:
-            zone = "待确认（上年 %+.0f%%，年化基准不可靠）" % (ann["yoy_annual"] * 100)
-        elif stale:
-            zone = "待确认（季报 -%.0f%%，基数过期）" % (-qyoy * 100)
-        else:
-            zone = "击球区（折价≥30%）"
+        # 只有「便宜」的结论才需要降级：折价是拿异常/过期基数算出来的，不给行动信号。
+        zone = ("待确认（%s）" % why) if why else "击球区（折价≥30%）"
     elif mos >= 15:
-        zone = ("待确认（上年 %+.0f%%，年化基准不可靠）" % (ann["yoy_annual"] * 100)) if crash \
-            else ("待确认（季报 -%.0f%%，基数过期）" % (-qyoy * 100)) if stale \
-            else "接近（折价15-30%）"
+        zone = ("待确认（%s）" % why) if why else "接近（折价15-30%）"
     elif mos >= 0:
         zone = "合理偏上"
     else:
@@ -492,14 +659,23 @@ def value_one(code, rt, rf, erp_list=(4.0, 5.0, 6.0)):
     cautions = []
     if div > 0.40:
         cautions.append("基数分歧 %.0f%%（最新 %.1f 亿 vs 5年中位 %.1f 亿），"
-                        "须人工判定是周期波动还是趋势性下滑"
+                        "须人工判定是周期波动、趋势变化还是一次性损益"
                         % (div * 100, latest_eff, mid5))
-    if ann:
+    if base_mode.startswith("TTM"):
+        cautions.append("基准=%s（最近四季合计 %.1f 亿，零假设；比例法年化 %.1f 亿、去年Q4 %.1f 亿作对照）"
+                        % (base_mode, latest_eff - adj,
+                           ann["est_yi"] if ann else 0,
+                           ann["q4_prev_yi"] if ann else 0))
+    elif ann:
         cautions.append("基准=%s（%s：%d 月累计 %.1f 亿 → 年化 %.1f 亿，去年Q4 %.1f 亿）"
                         % (base_mode, ann["method"], ann["months"],
                            ann["q_now_yi"], ann["est_yi"], ann["q4_prev_yi"]))
+    if qt.get("detail"):
+        cautions.append("单季走势 %s（%s%s）" % (
+            qt["detail"], qt["label"],
+            "，动能在减速" if qt.get("decel") else ""))
     if stale:
-        cautions.append("最新季报 %s 净利同比 %.0f%%，年化后仍可能高估，结论打折看"
+        cautions.append("最新季报 %s 累计同比 %.0f%%，年化后仍可能高估，结论打折看"
                         % (qtr, qyoy * 100))
     caution = "；".join(cautions)
 
@@ -512,11 +688,20 @@ def value_one(code, rt, rf, erp_list=(4.0, 5.0, 6.0)):
             "ann_method": ann["method"] if ann else None,
             "ann_span": ann["span"] if ann else None,
             "ann_est_yi": ann["est_yi"] if ann else None,
+            "ttm_yi": round(ttm, 1) if ttm else None,
+            "ttm_span": ttm_span,
             "ann_yoy": round(ann["yoy_annual"] * 100, 1) if (ann and ann.get("yoy_annual") is not None) else None,
             "mid5_owner_yi": round(mid5, 1), "latest_owner_yi": round(latest, 1),
             "divergence": round(div * 100, 1), "caution": caution,
             "net_debt": nd, "minority": minority, "absorb_deposit": absorb,
             "q_span": qtr, "q_yoy": round(qyoy * 100, 1) if qyoy is not None else None,
+            "q_trend": qt.get("label"), "q_detail": qt.get("detail"),
+            "q_decel": bool(qt.get("decel")),
+            "q_last": round(qt["last_yoy"] * 100, 1) if qt.get("last_yoy") is not None else None,
+            "q_series": [{"q": x["quarter"], "single_yi": x["single_yi"],
+                          "yoy": round(x["yoy"] * 100, 1) if x["yoy"] is not None else None,
+                          "acc_yoy": round(x["acc_yoy"] * 100, 1) if x["acc_yoy"] is not None else None}
+                         for x in qt.get("qs", [])],
             "g1": round(g1 * 100, 1), "g_rev": round(g_rev * 100, 1),
             "g_np": round(g_np * 100, 1), "rf_used": rf_used,
             "val_erp4": vals.get("4%"), "val_mid": mid, "val_erp6": vals.get("6%"),
@@ -583,6 +768,12 @@ def main():
                       r["net_debt"], r["minority"], r["g1"], r["g_rev"], r["g_np"]))
             if r.get("caution"):
                 print("     ⚠ %s" % r["caution"])
+            if r.get("q_series"):
+                seq = " · ".join(
+                    "%s %+.0f%%(%+.1f亿)" % (x["q"], x["yoy"], x["single_yi"])
+                    if x["yoy"] is not None else "%s n/a(%+.1f亿)" % (x["q"], x["single_yi"])
+                    for x in r["q_series"])
+                print("     ↳ 单季 %s" % seq)
 
     if args.json:
         json.dump({"rf": rf_info, "rf_used": rf_used, "rows": rows},
