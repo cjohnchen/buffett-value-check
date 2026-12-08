@@ -129,3 +129,5 @@
 6. **机制作估值输入**（1999）：机制不是独立打分项，是折现确定性输入；低 PE 不许掩盖机制裂缝（反面：吉比特 PE 10.8× 仍因"需不断重建的护城河"剔除）。
 
 > 最新经营增速务必用 `ai-berkshire/scripts/quarter_growth.py` 取（`RPT_LICO_FN_CPD` 接口 pageSize>500 会被截断、按单只 CODE 过滤返空，直接手写请求会静默返回一堆 0）。
+
+> **V6.0 全量底稿**：以上是摘要。要在 30 年问答里查某个主题到底怎么说，去 `ai-berkshire/references/shareholder-meetings-index.md`（17 维度精选 872 条）或 `ai-berkshire/references/shareholder-meetings/YYYY.md`（1994–2023 逐年逐字通读，全量 2,332 条、原文 162,012 行）。本精简版不重复收录，只保留选股最高频的那几十条。

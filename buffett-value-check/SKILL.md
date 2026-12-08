@@ -5,7 +5,7 @@ description: "按巴菲特致股东信（1977—2024）与股东大会实录（1
 
 # 巴菲特三段式体检（选股 / 持股 / 卖股）
 
-> **2026-12-08 更新**：规则库 `references/rules.md` 新增第 11 节「股东大会实录原话库（1994–2023）」——通读 3403 页实录全文，补入问答里说透、致股东信里没有的口径（能力圈边界/护城河动态加宽/机制是估值确定性输入/管理层现金三段论/回购三前提/浮存金 10–15 年成本/「然后呢」二次追问）。此前规则全部出自致股东信；本次只增补不覆盖。完整版见 `ai-berkshire/references/buffett-rules.md` 第 12 节。
+> **2026-12-08 更新（V6.0）**：规则库 `references/rules.md` 第 11 节「股东大会实录原话库（1994–2023）」已升级为**全量底稿**——30 年逐字通读原文 162,012 行、提炼 2,332 条原话（此前只有 26 条）。全量按 17 维度入 `ai-berkshire/references/shareholder-meetings-index.md`（872 条精选），逐年原始笔记入 `ai-berkshire/references/shareholder-meetings/YYYY.md`（30 份）。本 skill 只留选股最高频的摘要，查全量去上述两个路径。完整版见 `ai-berkshire/references/buffett-rules.md` 第 12 节（15 维度 101 条）。
 >
 > **V5.9 更新（2026-12-08）**：把上面的原话落地成强制动作——过完第 2 步能力圈闸门后，须逐只过「六判据 checklist」并填「护城河动态方向」（变宽/变窄/停滞 + 数据支撑），详见 `rules.md` 第 11.1 节。新增取数脚本 `ai-berkshire/scripts/quarter_growth.py` 供第 3 步后验最新经营。
 
