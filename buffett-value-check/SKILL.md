@@ -5,7 +5,9 @@ description: "按巴菲特致股东信（1977—2024）与股东大会实录（1
 
 # 巴菲特三段式体检（选股 / 持股 / 卖股）
 
-> **2026-12-08 更新（V6.0）**：规则库 `references/rules.md` 第 11 节「股东大会实录原话库（1994–2023）」已升级为**全量底稿**——30 年逐字通读原文 162,012 行、提炼 2,332 条原话（此前只有 26 条）。全量按 17 维度入 `ai-berkshire/references/shareholder-meetings-index.md`（872 条精选），逐年原始笔记入 `ai-berkshire/references/shareholder-meetings/YYYY.md`（30 份）。本 skill 只留选股最高频的摘要，查全量去上述两个路径。完整版见 `ai-berkshire/references/buffett-rules.md` 第 12 节（15 维度 101 条）。
+> **2026-12-08 更新（V6.2）**：选股入口改为**能力圈清单制**——先查 `ai-berkshire/references/moat-watchlist.md`（四类护城河，每只含机制/最大证伪点/动态/合理价），再用 `ai-berkshire/scripts/moat_reverse.py` 实时核价，全市场财务扫描降为补漏；定价用 `ai-berkshire/scripts/moat_value.py` 的**所有者收益 + 长期国债折现**（V6.2 口径：只扣维护性 capex、基数双向取、扣少数股东权益、Rf 按 3% 地板正常化、季报大幅下滑不给击球区信号），PE 倍数只作交叉验证。扫描走**双通道**（高毛利轻资产 + 低毛利制造成本优势），清单已扩到 34 只。个股体检的第一步应是"它在我的清单里吗、机制说不说得清"，而不是先看 PE。
+>
+> **2026-12-08 更新（V6.0）**：规则库 `references/rules.md` 第 11 节「股东大会实录原话库（1994–2023）」已升级为**全量底稿**——30 年逐字通读原文 162,012 行、提炼 2,332 条原话（此前只有 26 条）。全量按 17 维度入 `ai-berkshire/references/shareholder-meetings-index.md`（872 条精选），逐年原始笔记入 `ai-berkshire/references/shareholder-meetings/YYYY.md`（30 份）。本 skill 只留选股最高频的摘要，查全量去上述两个路径。完整版见 `ai-berkshire/references/buffett-rules.md` 第 12 节（22 子节 150 条）。
 >
 > **V5.9 更新（2026-12-08）**：把上面的原话落地成强制动作——过完第 2 步能力圈闸门后，须逐只过「六判据 checklist」并填「护城河动态方向」（变宽/变窄/停滞 + 数据支撑），详见 `rules.md` 第 11.1 节。新增取数脚本 `ai-berkshire/scripts/quarter_growth.py` 供第 3 步后验最新经营。
 
